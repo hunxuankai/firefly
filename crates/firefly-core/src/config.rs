@@ -494,7 +494,7 @@ fn rename_temp_file(tmp_path: &Path, target: &Path) -> Result<()> {
 
 /// Writes `content` to `<target>.tmp`, calls `sync_all()`, closes the handle,
 /// and replaces `target` safely across POSIX and Windows.
-fn atomic_write_file(target: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_file(target: &Path, content: &[u8]) -> Result<()> {
     let tmp_path = write_and_sync_temp_file(target, content)?;
     rename_temp_file(&tmp_path, target)
 }

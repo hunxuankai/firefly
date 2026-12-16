@@ -26,22 +26,9 @@ pub struct SynthesizedSseEvent {
 
 impl SynthesizedSseEvent {
     /// Formats this event into standard wire SSE bytes ending with `\n\n`.
+    /// Normalizes `\r\n` and `\r` to `\n`, and returns empty [`Bytes`] for completely empty events.
     pub fn to_wire_bytes(&self) -> Bytes {
-        let mut out = String::new();
-        if let Some(ev) = &self.event
-            && !ev.is_empty()
-        {
-            out.push_str("event: ");
-            out.push_str(ev);
-            out.push('\n');
-        }
-        for line in self.data.split('\n') {
-            out.push_str("data: ");
-            out.push_str(line);
-            out.push('\n');
-        }
-        out.push('\n');
-        Bytes::from(out)
+        crate::sse::format_sse_wire_bytes(self.event.as_deref(), &self.data)
     }
 }
 
@@ -129,13 +116,6 @@ pub enum AttemptDecision {
         error_code: Option<String>,
         error_type: Option<String>,
     },
-}
-
-/// Input payload representing upstream response status and headers.
-#[derive(Debug, Clone)]
-pub struct ResponseHeadersInput {
-    pub status: u16,
-    pub headers: HashMap<String, String>,
 }
 
 /// Action returned by `on_response_headers`.

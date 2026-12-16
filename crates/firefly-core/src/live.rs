@@ -3,16 +3,16 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::atomic_write_file;
 use crate::db::now_utc_timestamp;
 use crate::protocol::Protocol;
 
@@ -100,6 +100,8 @@ struct LiveStateInner {
     tx: broadcast::Sender<LiveEvent>,
     status_file_path: Option<PathBuf>,
     flush_lock: Mutex<()>,
+    flush_dirty: AtomicBool,
+    flush_in_flight: AtomicBool,
 }
 
 /// Manages active requests, live broadcast events, per-request cancel/retry-now controls,
@@ -118,6 +120,8 @@ impl LiveStateManager {
                 tx,
                 status_file_path,
                 flush_lock: Mutex::new(()),
+                flush_dirty: AtomicBool::new(false),
+                flush_in_flight: AtomicBool::new(false),
             }),
         }
     }
@@ -169,10 +173,10 @@ impl LiveStateManager {
                     retry_now: retry_now.clone(),
                 },
             );
+            let _ = self.inner.tx.send(LiveEvent::Started { request });
         }
 
-        self.emit_event(LiveEvent::Started { request });
-        self.flush_status_file();
+        self.schedule_status_flush();
 
         LiveRequestGuard {
             manager: self.clone(),
@@ -184,9 +188,9 @@ impl LiveStateManager {
     }
 
     /// Applies a [`LivePatch`] to an active request, emits [`LiveEvent::Updated`],
-    /// and updates the status file.
+    /// and schedules a status file update.
     pub fn update(&self, request_id: &str, patch: LivePatch) {
-        let updated = {
+        let should_flush = {
             let mut entries = self
                 .inner
                 .entries
@@ -198,10 +202,16 @@ impl LiveStateManager {
 
             let req = &mut entry.request;
             if let Some(phase) = patch.phase {
-                let clear_for_phase =
-                    matches!(phase.as_str(), "streaming" | "done") && patch.retry_in_ms.is_none();
+                let leaving_retrying = req.phase == "retrying" && phase != "retrying";
+                let clear_for_phase = matches!(phase.as_str(), "streaming" | "done");
                 req.phase = phase;
-                if clear_for_phase {
+                if leaving_retrying {
+                    req.retry_in_ms = None;
+                    req.next_retry_at = None;
+                    req.reason = None;
+                    req.rate_limit_kind = None;
+                    req.message = None;
+                } else if clear_for_phase {
                     req.retry_in_ms = None;
                     req.next_retry_at = None;
                 }
@@ -241,32 +251,41 @@ impl LiveStateManager {
             }
 
             req.elapsed_ms = elapsed_millis(entry.started_instant);
-            req.clone()
+            let _ = self
+                .inner
+                .tx
+                .send(LiveEvent::Updated { request: req.clone() });
+            true
         };
 
-        self.emit_event(LiveEvent::Updated { request: updated });
-        self.flush_status_file();
+        if should_flush {
+            self.schedule_status_flush();
+        }
     }
 
-    /// Removes an active request, emits [`LiveEvent::Finished`], and flushes the status file.
+    /// Removes an active request, emits [`LiveEvent::Finished`], and schedules a status file update.
     pub fn finish(&self, request_id: &str, status: Option<u16>) {
-        let removed = {
+        let should_flush = {
             let mut entries = self
                 .inner
                 .entries
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            entries.remove(request_id)
+            if let Some(entry) = entries.remove(request_id) {
+                let duration_ms = elapsed_millis(entry.started_instant);
+                let _ = self.inner.tx.send(LiveEvent::Finished {
+                    request_id: request_id.to_string(),
+                    status,
+                    duration_ms,
+                });
+                true
+            } else {
+                false
+            }
         };
 
-        if let Some(entry) = removed {
-            let duration_ms = elapsed_millis(entry.started_instant);
-            self.emit_event(LiveEvent::Finished {
-                request_id: request_id.to_string(),
-                status,
-                duration_ms,
-            });
-            self.flush_status_file();
+        if should_flush {
+            self.schedule_status_flush();
         }
     }
 
@@ -332,13 +351,16 @@ impl LiveStateManager {
     }
 
     /// Wakes a retrying request immediately to skip the remaining backoff sleep.
+    /// Returns `false` if the request does not exist or is not currently in `"retrying"` phase.
     pub fn retry_now(&self, request_id: &str) -> bool {
         let entries = self
             .inner
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(entry) = entries.get(request_id) {
+        if let Some(entry) = entries.get(request_id)
+            && entry.request.phase == "retrying"
+        {
             entry.retry_now.notify_one();
             true
         } else {
@@ -346,8 +368,53 @@ impl LiveStateManager {
         }
     }
 
-    /// Atomically writes the current status snapshot to the configured `status_file_path`.
-    /// Logs a warning on I/O failure and never panics.
+    /// Coalesces implicit status file writes onto Tokio's blocking pool when running inside
+    /// a Tokio runtime, falling back to a synchronous write otherwise.
+    fn schedule_status_flush(&self) {
+        if self.inner.status_file_path.is_none() {
+            return;
+        }
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.inner.flush_dirty.store(true, Ordering::SeqCst);
+            if self
+                .inner
+                .flush_in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let manager = self.clone();
+                handle.spawn_blocking(move || {
+                    manager.drain_background_flush();
+                });
+            }
+        } else {
+            self.flush_status_file();
+        }
+    }
+
+    fn drain_background_flush(&self) {
+        loop {
+            self.inner.flush_dirty.store(false, Ordering::SeqCst);
+            self.flush_status_file();
+
+            self.inner.flush_in_flight.store(false, Ordering::SeqCst);
+            if !self.inner.flush_dirty.load(Ordering::SeqCst) {
+                break;
+            }
+            if self
+                .inner
+                .flush_in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    /// Synchronously writes the current status snapshot to the configured `status_file_path`
+    /// via a `.tmp` file and rename (no `fsync`). Logs a warning on I/O failure and never panics.
     pub fn flush_status_file(&self) {
         let Some(path) = &self.inner.status_file_path else {
             return;
@@ -380,7 +447,7 @@ impl LiveStateManager {
             return;
         }
 
-        if let Err(err) = atomic_write_file(path, &payload) {
+        if let Err(err) = write_ephemeral_status_file(path, &payload) {
             tracing::warn!(
                 path = %path.display(),
                 error = %err,
@@ -388,6 +455,29 @@ impl LiveStateManager {
             );
         }
     }
+}
+
+/// Writes an ephemeral status snapshot directly to `<target>.tmp` without `fsync` and renames it
+/// into place (with at most one brief retry for transient reader contention).
+fn write_ephemeral_status_file(target: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut tmp_os = target.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    if let Err(err) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(first_err) = fs::rename(&tmp_path, target) {
+        std::thread::sleep(Duration::from_millis(5));
+        if let Err(retry_err) = fs::rename(&tmp_path, target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(if cfg!(windows) { retry_err } else { first_err });
+        }
+    }
+
+    Ok(())
 }
 
 /// RAII handle for an active request registered in [`LiveStateManager`].

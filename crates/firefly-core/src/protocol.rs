@@ -50,25 +50,31 @@ pub enum RouteTarget {
     DefaultSite { upstream_path: String },
 }
 
+fn strip_query(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or(path)
+}
+
 fn normalize_leading_slash(path: &str) -> String {
-    if path.is_empty() {
-        "/".to_string()
-    } else if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    }
+    format!("/{}", path.trim_start_matches('/'))
 }
 
 fn is_valid_site_id(site_id: &str) -> bool {
     if site_id.is_empty() || site_id == "." || site_id.contains("..") {
         return false;
     }
-    if site_id.contains('\\') || site_id.contains('\0') {
+    if site_id.bytes().any(|b| b.is_ascii_control())
+        || site_id.contains('\\')
+        || site_id.contains('?')
+        || site_id.contains('#')
+    {
         return false;
     }
     let lower = site_id.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+    if lower.contains("%00")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
         return false;
     }
     true
@@ -76,7 +82,8 @@ fn is_valid_site_id(site_id: &str) -> bool {
 
 /// Resolves an incoming proxy path into a health probe, explicit site route, or default site route.
 pub fn resolve_route(path: &str) -> RouteTarget {
-    let normalized = normalize_leading_slash(path);
+    let path_only = strip_query(path);
+    let normalized = normalize_leading_slash(path_only);
 
     if normalized == HEALTH_PATH {
         return RouteTarget::Health;
@@ -89,13 +96,7 @@ pub fn resolve_route(path: &str) -> RouteTarget {
         };
 
         if is_valid_site_id(site_id) {
-            let upstream_path = if rest.is_empty() {
-                "/".to_string()
-            } else if rest.starts_with('/') {
-                rest.to_string()
-            } else {
-                format!("/{rest}")
-            };
+            let upstream_path = normalize_leading_slash(rest);
 
             return RouteTarget::Site {
                 site_id: site_id.to_string(),
@@ -107,10 +108,6 @@ pub fn resolve_route(path: &str) -> RouteTarget {
     RouteTarget::DefaultSite {
         upstream_path: normalized,
     }
-}
-
-fn strip_query(path: &str) -> &str {
-    path.split('?').next().unwrap_or(path)
 }
 
 fn matches_endpoint(path: &str, prefix: &str) -> bool {
@@ -148,8 +145,7 @@ pub fn detect_protocol(upstream_path: &str) -> Protocol {
         || matches_endpoint(path, "/chat/completions")
         || matches_endpoint(path, "/v1/completions")
         || matches_endpoint(path, "/v1/embeddings")
-        || path == "/v1/models"
-        || path == "/v1/models/"
+        || matches_endpoint(path, "/v1/models")
     {
         return Protocol::OpenAi;
     }

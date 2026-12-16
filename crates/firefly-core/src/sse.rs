@@ -29,9 +29,9 @@ impl SseFrame {
     }
 
     /// Returns `true` when this frame represents meaningful upstream progress
-    /// (non-empty `data` and not a `ping` keepalive event).
+    /// (non-whitespace `data` and not a `ping` keepalive event).
     pub fn is_progress_event(&self) -> bool {
-        !self.data.is_empty() && self.effective_type() != Some("ping")
+        !self.data.trim().is_empty() && self.effective_type() != Some("ping")
     }
 
     /// Returns `true` when this frame is a pure comment/keepalive or pre-output stream prelude
@@ -49,9 +49,19 @@ impl SseFrame {
                 "ping"
                 | "message_start"
                 | "response.created"
+                | "response.queued"
                 | "response.in_progress"
-                | "response.content_part.added",
+                | "response.content_part.added"
+                | "response.reasoning_summary_part.added",
             ) => true,
+            Some("content_block_start") => self
+                .json
+                .as_ref()
+                .and_then(|v| v.get("content_block"))
+                .and_then(|block| block.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|block_type| matches!(block_type, "text" | "thinking")),
+            Some("message_delta") => !self.json.as_ref().is_some_and(has_delta_output),
             Some("response.output_item.added") => self
                 .json
                 .as_ref()
@@ -77,7 +87,13 @@ impl SseFrame {
             return true;
         }
 
-        if self.is_prelude_or_keepalive() || self.is_error_frame() {
+        if self.is_error_frame() || self.is_prelude_or_keepalive() {
+            return false;
+        }
+
+        if let Some(json) = &self.json
+            && self.is_empty_output_envelope(json)
+        {
             return false;
         }
 
@@ -89,24 +105,19 @@ impl SseFrame {
         if !self.raw.is_empty() {
             return self.raw.clone();
         }
+        format_sse_wire_bytes(self.event_type.as_deref(), &self.data)
+    }
 
-        let mut out = String::new();
-        if let Some(ev) = &self.event_type
-            && !ev.is_empty()
+    fn is_empty_output_envelope(&self, json: &Value) -> bool {
+        if json.get("choices").is_some_and(Value::is_array)
+            || json.get("candidates").is_some_and(Value::is_array)
+            || json.get("usageMetadata").is_some()
         {
-            out.push_str("event: ");
-            out.push_str(ev);
-            out.push('\n');
+            return true;
         }
-        if !self.data.is_empty() {
-            for line in self.data.split('\n') {
-                out.push_str("data: ");
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        out.push('\n');
-        Bytes::from(out)
+
+        self.effective_type()
+            .is_some_and(|ty| ty == "content_block_delta" || ty.ends_with(".delta"))
     }
 
     fn is_error_frame(&self) -> bool {
@@ -123,11 +134,49 @@ impl SseFrame {
     }
 }
 
+/// Serializes an optional SSE event name and data payload into normalized wire bytes.
+/// Normalizes `\r\n` and `\r` to `\n`, and returns empty [`Bytes`] for completely empty frames.
+pub(crate) fn format_sse_wire_bytes(event_type: Option<&str>, data: &str) -> Bytes {
+    let event: Option<String> = event_type.and_then(|ev| {
+        let cleaned: String = ev.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+    let has_data = !data.is_empty();
+    if event.is_none() && !has_data {
+        return Bytes::new();
+    }
+
+    let mut out = String::new();
+    if let Some(ev) = event {
+        out.push_str("event: ");
+        out.push_str(&ev);
+        out.push('\n');
+    }
+    if has_data {
+        let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+        for line in normalized.split('\n') {
+            out.push_str("data: ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    Bytes::from(out)
+}
+
 /// Incremental byte-oriented SSE frame splitter handling arbitrary chunk boundaries
 /// across `\r\n`, `\n`, `\r`, and mixed line endings.
 #[derive(Debug, Default)]
 pub struct SseFrameParser {
     buf: Vec<u8>,
+    scan_pos: usize,
+    line_start: usize,
+    seen_non_empty_line: bool,
 }
 
 enum FrameScan {
@@ -138,7 +187,7 @@ enum FrameScan {
 
 impl SseFrameParser {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self::default()
     }
 
     /// Appends a chunk of bytes and returns all complete SSE frames parsed so far.
@@ -154,18 +203,27 @@ impl SseFrameParser {
         self.drain_frames(true)
     }
 
+    fn reset_scan_state(&mut self) {
+        self.scan_pos = 0;
+        self.line_start = 0;
+        self.seen_non_empty_line = false;
+    }
+
     fn drain_frames(&mut self, is_eof: bool) -> Vec<SseFrame> {
         let mut frames = Vec::new();
         loop {
             if self.buf.is_empty() {
+                self.reset_scan_state();
                 break;
             }
-            match scan_next_frame(&self.buf, is_eof) {
+            match self.scan_next_frame(is_eof) {
                 FrameScan::SkipLeadingBlank(end) => {
                     self.buf.drain(..end);
+                    self.reset_scan_state();
                 }
                 FrameScan::Frame(end) => {
                     let raw_bytes: Vec<u8> = self.buf.drain(..end).collect();
+                    self.reset_scan_state();
                     frames.push(parse_frame(raw_bytes));
                 }
                 FrameScan::NeedMore => break,
@@ -173,58 +231,60 @@ impl SseFrameParser {
         }
         frames
     }
-}
 
-fn scan_next_frame(buf: &[u8], is_eof: bool) -> FrameScan {
-    let mut pos = 0;
-    let mut seen_non_empty_line = false;
+    fn scan_next_frame(&mut self, is_eof: bool) -> FrameScan {
+        let len = self.buf.len();
 
-    while pos < buf.len() {
-        let line_start = pos;
-        let mut i = pos;
-        while i < buf.len() && buf[i] != b'\r' && buf[i] != b'\n' {
-            i += 1;
-        }
+        while self.scan_pos < len {
+            let mut i = self.scan_pos;
+            while i < len && self.buf[i] != b'\r' && self.buf[i] != b'\n' {
+                i += 1;
+            }
 
-        if i == buf.len() {
-            return if is_eof {
-                FrameScan::Frame(buf.len())
-            } else {
-                FrameScan::NeedMore
-            };
-        }
+            if i == len {
+                self.scan_pos = len;
+                return if is_eof {
+                    FrameScan::Frame(len)
+                } else {
+                    FrameScan::NeedMore
+                };
+            }
 
-        let line_end_after_eol = if buf[i] == b'\r' {
-            if i + 1 == buf.len() {
-                if !is_eof {
-                    // Hold trailing `\r` until we see whether the next chunk starts with `\n`.
-                    return FrameScan::NeedMore;
+            let line_end_after_eol = if self.buf[i] == b'\r' {
+                if i + 1 == len {
+                    if !is_eof {
+                        // Hold trailing `\r` until the next chunk arrives so we can tell
+                        // whether it is `\r\n` or a standalone `\r` line terminator.
+                        self.scan_pos = i;
+                        return FrameScan::NeedMore;
+                    }
+                    i + 1
+                } else if self.buf[i + 1] == b'\n' {
+                    i + 2
+                } else {
+                    i + 1
                 }
-                i + 1
-            } else if buf[i + 1] == b'\n' {
-                i + 2
             } else {
                 i + 1
-            }
-        } else {
-            i + 1
-        };
+            };
 
-        if i == line_start {
-            if !seen_non_empty_line {
-                return FrameScan::SkipLeadingBlank(line_end_after_eol);
+            if i == self.line_start {
+                if !self.seen_non_empty_line {
+                    return FrameScan::SkipLeadingBlank(line_end_after_eol);
+                }
+                return FrameScan::Frame(line_end_after_eol);
             }
-            return FrameScan::Frame(line_end_after_eol);
+
+            self.seen_non_empty_line = true;
+            self.line_start = line_end_after_eol;
+            self.scan_pos = line_end_after_eol;
         }
 
-        seen_non_empty_line = true;
-        pos = line_end_after_eol;
-    }
-
-    if is_eof && seen_non_empty_line {
-        FrameScan::Frame(buf.len())
-    } else {
-        FrameScan::NeedMore
+        if is_eof && (self.seen_non_empty_line || self.scan_pos > self.line_start) {
+            FrameScan::Frame(len)
+        } else {
+            FrameScan::NeedMore
+        }
     }
 }
 
@@ -319,6 +379,15 @@ fn non_empty_array(val: Option<&Value>) -> bool {
 fn has_embedded_output(v: &Value) -> bool {
     if non_empty_array(v.get("output"))
         || non_empty_array(v.get("response").and_then(|r| r.get("output")))
+        || non_empty_array(v.get("message").and_then(|m| m.get("content")))
+    {
+        return true;
+    }
+
+    if let Some(block) = v.get("content_block")
+        && (non_empty_str(block.get("text"))
+            || non_empty_str(block.get("thinking"))
+            || non_empty_str(block.get("data")))
     {
         return true;
     }

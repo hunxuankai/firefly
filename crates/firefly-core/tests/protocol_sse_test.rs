@@ -19,9 +19,27 @@ use tokio_util::sync::CancellationToken;
 #[test]
 fn route_resolution_handles_explicit_site_default_health_and_malformed_paths() {
     assert_eq!(resolve_route("/__firefly/health"), RouteTarget::Health);
+    assert_eq!(resolve_route("/__firefly/health?x=1"), RouteTarget::Health);
+    assert_eq!(resolve_route("/__firefly/health#top"), RouteTarget::Health);
 
     assert_eq!(
         resolve_route("/s/anyrouter/v1/messages"),
+        RouteTarget::Site {
+            site_id: "anyrouter".into(),
+            upstream_path: "/v1/messages".into(),
+        }
+    );
+
+    assert_eq!(
+        resolve_route("/s/anyrouter?foo=bar"),
+        RouteTarget::Site {
+            site_id: "anyrouter".into(),
+            upstream_path: "/".into(),
+        }
+    );
+
+    assert_eq!(
+        resolve_route("/s/anyrouter/v1/messages?beta=true"),
         RouteTarget::Site {
             site_id: "anyrouter".into(),
             upstream_path: "/v1/messages".into(),
@@ -41,6 +59,21 @@ fn route_resolution_handles_explicit_site_default_health_and_malformed_paths() {
         RouteTarget::Site {
             site_id: "anyrouter".into(),
             upstream_path: "/".into(),
+        }
+    );
+
+    // Collapses redundant leading slashes to prevent protocol-relative //evil.com paths
+    assert_eq!(
+        resolve_route("/s/anyrouter///evil.com/v1/messages"),
+        RouteTarget::Site {
+            site_id: "anyrouter".into(),
+            upstream_path: "/evil.com/v1/messages".into(),
+        }
+    );
+    assert_eq!(
+        resolve_route("//evil.com/v1/messages"),
+        RouteTarget::DefaultSite {
+            upstream_path: "/evil.com/v1/messages".into(),
         }
     );
 
@@ -65,7 +98,7 @@ fn route_resolution_handles_explicit_site_default_health_and_malformed_paths() {
         }
     );
 
-    // Malformed /s/ paths and traversal attempts must not resolve to RouteTarget::Site
+    // Malformed /s/ paths, control chars, and traversal attempts must not resolve to RouteTarget::Site
     for malformed in [
         "/s/",
         "/s//v1/messages",
@@ -74,6 +107,9 @@ fn route_resolution_handles_explicit_site_default_health_and_malformed_paths() {
         "/s/.",
         "/s/foo..bar/v1/messages",
         "/s/%2e%2e/v1/messages",
+        "/s/%00/v1/messages",
+        "/s/bad\nid/v1/messages",
+        "/s/bad\x7fid/v1/messages",
         "/s/bad\\id/v1/messages",
     ] {
         assert!(
@@ -105,6 +141,7 @@ fn protocol_detection_identifies_all_three_vendors_and_edge_cases() {
     assert_eq!(detect_protocol("/v1/completions"), Protocol::OpenAi);
     assert_eq!(detect_protocol("/v1/embeddings"), Protocol::OpenAi);
     assert_eq!(detect_protocol("/v1/models"), Protocol::OpenAi);
+    assert_eq!(detect_protocol("/v1/models/gpt-4o"), Protocol::OpenAi);
     assert_eq!(Protocol::OpenAi.as_str(), "openai");
     assert_eq!(Protocol::OpenAi.to_string(), "openai");
 
@@ -217,6 +254,28 @@ fn sse_parser_handles_split_chunks_crlf_cr_multiline_and_utf8() {
     assert_eq!(byte_frames[0].data, " leading-space");
     assert_eq!(byte_frames[1].data, "no-space");
     assert_eq!(byte_frames[2].data, "cr-only");
+
+    // 3-chunk trailing \r split: \r + \n\r + \n
+    let mut p_crlf = SseFrameParser::new();
+    assert!(p_crlf.push(b"data: a\r").is_empty());
+    assert!(p_crlf.push(b"\n\r").is_empty());
+    let f = p_crlf.push(b"\n");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].data, "a");
+    assert_eq!(f[0].raw.as_ref(), b"data: a\r\n\r\n");
+    assert!(p_crlf.finish().is_empty());
+
+    // 3-chunk trailing \r split: \r + \r + data: b
+    let mut p_cr = SseFrameParser::new();
+    assert!(p_cr.push(b"data: a\r").is_empty());
+    assert!(p_cr.push(b"\r").is_empty());
+    let f = p_cr.push(b"data: b");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].data, "a");
+    assert_eq!(f[0].raw.as_ref(), b"data: a\r\r");
+    let tail = p_cr.finish();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].data, "b");
 }
 
 #[test]
@@ -325,7 +384,8 @@ fn sse_frame_classifies_prelude_keepalive_and_committed_output() {
     assert!(!frames[0].is_prelude_or_keepalive());
     assert!(frames[0].has_committed_output());
 
-    // to_wire_bytes formats synthesized frames when raw is empty
+    // to_wire_bytes formats synthesized frames when raw is empty, normalizes CR/CRLF,
+    // and avoids emitting bare "\n" for completely empty frames.
     let synth = SseFrame {
         raw: Bytes::new(),
         event_type: Some("ping".into()),
@@ -336,6 +396,78 @@ fn sse_frame_classifies_prelude_keepalive_and_committed_output() {
         synth.to_wire_bytes().as_ref(),
         b"event: ping\ndata: {\"type\":\"ping\"}\n\n"
     );
+
+    let multiline_cr = SseFrame {
+        raw: Bytes::new(),
+        event_type: Some("note".into()),
+        data: "line1\r\nline2\rline3".into(),
+        json: None,
+    };
+    assert_eq!(
+        multiline_cr.to_wire_bytes().as_ref(),
+        b"event: note\ndata: line1\ndata: line2\ndata: line3\n\n"
+    );
+
+    let empty_frame = SseFrame {
+        raw: Bytes::new(),
+        event_type: None,
+        data: String::new(),
+        json: None,
+    };
+    assert!(empty_frame.to_wire_bytes().is_empty());
+
+    // Whitespace-only data is not a progress event
+    let ws_frames = parser.push(b"data:    \n\n");
+    assert_eq!(ws_frames.len(), 1);
+    assert!(!ws_frames[0].is_progress_event());
+    assert!(ws_frames[0].is_prelude_or_keepalive());
+    assert!(!ws_frames[0].has_committed_output());
+
+    // Regression tests for non-output envelopes and side-effectful starts
+    let non_output_cases: &[&[u8]] = &[
+        // OpenAI Chat role-only initial chunk and empty choices
+        b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+        b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        b"data: {\"choices\":[]}\n\n",
+        // Anthropic empty content_block_start, empty content_block_delta, message_delta without output
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n",
+        b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n",
+        // Gemini empty parts and usageMetadata-only
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]}}]}\n\n",
+        b"data: {\"usageMetadata\":{\"promptTokenCount\":12}}\n\n",
+        // OpenAI Responses queued, empty reasoning_summary_part.added, and empty delta
+        b"data: {\"type\":\"response.queued\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n",
+        b"data: {\"type\":\"response.reasoning_summary_part.added\",\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n",
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n",
+    ];
+    for raw in non_output_cases {
+        let frames = parser.push(raw);
+        assert_eq!(frames.len(), 1);
+        assert!(
+            !frames[0].has_committed_output(),
+            "expected has_committed_output == false for {}",
+            frames[0].data
+        );
+    }
+
+    // Side-effectful starts and non-empty block starts MUST commit output
+    let committed_cases: &[&[u8]] = &[
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{}}}\n\n",
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_1\",\"name\":\"web_search\"}}\n\n",
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
+        b"data: {\"type\":\"response.reasoning_summary_part.added\",\"part\":{\"type\":\"summary_text\",\"text\":\"thinking...\"}}\n\n",
+    ];
+    for raw in committed_cases {
+        let frames = parser.push(raw);
+        assert_eq!(frames.len(), 1);
+        assert!(
+            frames[0].has_committed_output(),
+            "expected has_committed_output == true for {}",
+            frames[0].data
+        );
+    }
 }
 
 #[tokio::test]
@@ -363,6 +495,16 @@ async fn live_state_tracks_lifecycle_events_controls_and_atomic_status_file() {
         }
         other => panic!("expected Started event, got {other:?}"),
     }
+
+    // retry_now must NOT notify while in "connecting" phase
+    let notify = guard.retry_notify();
+    assert!(!live.retry_now("req-1"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), notify.notified())
+            .await
+            .is_err(),
+        "retry_now must not store a permit while not retrying"
+    );
 
     // Update to retrying
     live.update(
@@ -401,8 +543,7 @@ async fn live_state_tracks_lifecycle_events_controls_and_atomic_status_file() {
     assert_eq!(snap.requests[0].site_id, "anyrouter");
     assert_eq!(snap.requests[0].phase, "retrying");
 
-    // retry_now wakes the waiter
-    let notify = guard.retry_notify();
+    // retry_now wakes the waiter when in "retrying" phase
     assert!(live.retry_now("req-1"));
     assert!(!live.retry_now("missing"));
     tokio::time::timeout(Duration::from_millis(200), notify.notified())
@@ -416,12 +557,11 @@ async fn live_state_tracks_lifecycle_events_controls_and_atomic_status_file() {
     assert!(!live.cancel_request("missing"));
     assert!(cancel.is_cancelled());
 
-    // Clear retry_in via patch and emit custom PluginUpdateCheck event
+    // Transitioning away from "retrying" clears stale retry fields unless explicitly supplied
     live.update(
         "req-1",
         LivePatch {
             phase: Some("streaming".into()),
-            clear_retry_in: true,
             ..Default::default()
         },
     );
@@ -430,6 +570,43 @@ async fn live_state_tracks_lifecycle_events_controls_and_atomic_status_file() {
             assert_eq!(request.phase, "streaming");
             assert_eq!(request.retry_in_ms, None);
             assert_eq!(request.next_retry_at, None);
+            assert_eq!(request.reason, None);
+            assert_eq!(request.rate_limit_kind, None);
+            assert_eq!(request.message, None);
+        }
+        other => panic!("expected Updated event, got {other:?}"),
+    }
+    assert!(!live.retry_now("req-1"));
+
+    // Transitioning away from "retrying" preserves explicitly supplied message while clearing omitted fields
+    live.update(
+        "req-1",
+        LivePatch {
+            phase: Some("retrying".into()),
+            retry_in_ms: Some(1000),
+            reason: Some("rate_limit".into()),
+            rate_limit_kind: Some("rpm".into()),
+            message: Some("Retry 4".into()),
+            ..Default::default()
+        },
+    );
+    let _ = rx.recv().await.unwrap();
+    live.update(
+        "req-1",
+        LivePatch {
+            phase: Some("connecting".into()),
+            message: Some("Reconnecting".into()),
+            ..Default::default()
+        },
+    );
+    match rx.recv().await.unwrap() {
+        LiveEvent::Updated { request } => {
+            assert_eq!(request.phase, "connecting");
+            assert_eq!(request.retry_in_ms, None);
+            assert_eq!(request.next_retry_at, None);
+            assert_eq!(request.reason, None);
+            assert_eq!(request.rate_limit_kind, None);
+            assert_eq!(request.message.as_deref(), Some("Reconnecting"));
         }
         other => panic!("expected Updated event, got {other:?}"),
     }
@@ -486,11 +663,22 @@ async fn live_state_tracks_lifecycle_events_controls_and_atomic_status_file() {
         other => panic!("expected Finished event on drop, got {other:?}"),
     }
 
-    // Status file reflects empty state after drop
-    let final_raw = std::fs::read_to_string(&status_path).unwrap();
-    let final_snap: LiveStatusSnapshot = serde_json::from_str(&final_raw).unwrap();
-    assert_eq!(final_snap.active_count, 0);
-    assert_eq!(final_snap.retrying_count, 0);
+    // Background status file flush reflects empty state after drop
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        if let Ok(final_raw) = std::fs::read_to_string(&status_path)
+            && let Ok(final_snap) = serde_json::from_str::<LiveStatusSnapshot>(&final_raw)
+            && final_snap.active_count == 0
+            && final_snap.retrying_count == 0
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for background live-status.json flush after drop"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -590,4 +778,19 @@ async fn noop_dispatcher_returns_pass_and_default_timeouts() {
         synth_ev.to_wire_bytes().as_ref(),
         b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
     );
+
+    let synth_cr = SynthesizedSseEvent {
+        event: None,
+        data: "a\r\nb\rc".into(),
+    };
+    assert_eq!(
+        synth_cr.to_wire_bytes().as_ref(),
+        b"data: a\ndata: b\ndata: c\n\n"
+    );
+
+    let synth_empty = SynthesizedSseEvent {
+        event: None,
+        data: String::new(),
+    };
+    assert!(synth_empty.to_wire_bytes().is_empty());
 }

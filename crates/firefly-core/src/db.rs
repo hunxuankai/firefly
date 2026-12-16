@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,25 @@ CREATE INDEX IF NOT EXISTS idx_plugin_executions_plugin_id
     ON plugin_executions(plugin_id);
 "#;
 
+/// Returns the current UTC timestamp formatted as fixed-width RFC 3339 with millisecond precision
+/// (`YYYY-MM-DDTHH:MM:SS.sssZ`), matching JavaScript `Date.prototype.toISOString()`.
+pub fn now_utc_timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Normalizes an RFC 3339 timestamp string to fixed-width UTC millisecond precision
+/// (`YYYY-MM-DDTHH:MM:SS.sssZ`) so SQLite lexicographic ordering and comparisons are exact.
+///
+/// If `ts` cannot be parsed as RFC 3339, returns `ts` unchanged.
+pub fn normalize_utc_timestamp(ts: &str) -> String {
+    match DateTime::parse_from_rfc3339(ts) {
+        Ok(dt) => dt
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Millis, true),
+        Err(_) => ts.to_string(),
+    }
+}
+
 /// Thread-safe handle to the local SQLite WAL database.
 #[derive(Clone, Debug)]
 pub struct Database {
@@ -128,7 +147,7 @@ impl RequestLogRow {
     pub fn stub(id: impl Into<String>, site_id: impl Into<String>, status: u16) -> Self {
         Self {
             id: id.into(),
-            created_at: Utc::now().to_rfc3339(),
+            created_at: now_utc_timestamp(),
             site_id: site_id.into(),
             protocol: "anthropic".to_string(),
             method: "POST".to_string(),
@@ -276,6 +295,7 @@ impl Database {
     /// Inserts a row into `request_logs`.
     pub fn insert_request_log(&self, row: &RequestLogRow) -> Result<()> {
         let conn = self.lock_conn()?;
+        let created_at = normalize_utc_timestamp(&row.created_at);
         conn.execute(
             "INSERT INTO request_logs (
                 id, created_at, site_id, protocol, method, path,
@@ -290,7 +310,7 @@ impl Database {
             )",
             params![
                 row.id,
-                row.created_at,
+                created_at,
                 row.site_id,
                 row.protocol,
                 row.method,
@@ -316,6 +336,7 @@ impl Database {
     /// Inserts a row into `attempt_logs` and returns the generated row ID.
     pub fn insert_attempt_log(&self, row: &AttemptLogRow) -> Result<i64> {
         let conn = self.lock_conn()?;
+        let started_at = normalize_utc_timestamp(&row.started_at);
         conn.execute(
             "INSERT INTO attempt_logs (
                 request_id, attempt, started_at, duration_ms,
@@ -331,7 +352,7 @@ impl Database {
             params![
                 row.request_id,
                 i64::from(row.attempt),
-                row.started_at,
+                started_at,
                 row.duration_ms,
                 row.connection_phase,
                 row.reused_socket.map(i64::from),
@@ -357,6 +378,7 @@ impl Database {
     /// Inserts a row into `plugin_executions` and returns the generated row ID.
     pub fn insert_plugin_execution(&self, row: &PluginExecutionRow) -> Result<i64> {
         let conn = self.lock_conn()?;
+        let created_at = normalize_utc_timestamp(&row.created_at);
         conn.execute(
             "INSERT INTO plugin_executions (
                 request_id, plugin_id, hook, duration_ms, action, error, created_at
@@ -368,7 +390,7 @@ impl Database {
                 row.duration_ms,
                 row.action,
                 row.error,
-                row.created_at,
+                created_at,
             ],
         )
         .with_context(|| {
@@ -422,11 +444,11 @@ impl Database {
         }
         if let Some(since) = &filter.since {
             conditions.push("r.created_at >= ?");
-            bind_values.push(SqlValue::Text(since.clone()));
+            bind_values.push(SqlValue::Text(normalize_utc_timestamp(since)));
         }
         if let Some(until) = &filter.until {
             conditions.push("r.created_at <= ?");
-            bind_values.push(SqlValue::Text(until.clone()));
+            bind_values.push(SqlValue::Text(normalize_utc_timestamp(until)));
         }
 
         if !conditions.is_empty() {
@@ -439,16 +461,16 @@ impl Database {
         match (filter.limit, filter.offset) {
             (Some(limit), Some(offset)) => {
                 sql.push_str(" LIMIT ? OFFSET ?");
-                bind_values.push(SqlValue::Integer(limit as i64));
-                bind_values.push(SqlValue::Integer(offset as i64));
+                bind_values.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+                bind_values.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
             }
             (Some(limit), None) => {
                 sql.push_str(" LIMIT ?");
-                bind_values.push(SqlValue::Integer(limit as i64));
+                bind_values.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
             }
             (None, Some(offset)) => {
                 sql.push_str(" LIMIT -1 OFFSET ?");
-                bind_values.push(SqlValue::Integer(offset as i64));
+                bind_values.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
             }
             (None, None) => {}
         }
@@ -535,17 +557,27 @@ impl Database {
     /// Deletes logs older than `retention_days` and caps total rows at `max_rows`
     /// (keeping newest rows), then runs `PRAGMA wal_checkpoint(TRUNCATE);`.
     pub fn prune_logs(&self, retention_days: u32, max_rows: usize) -> Result<usize> {
-        let conn = self.lock_conn()?;
-        let cutoff = (Utc::now() - Duration::days(i64::from(retention_days))).to_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let cutoff = Duration::try_days(i64::from(retention_days))
+            .and_then(|delta| Utc::now().checked_sub_signed(delta))
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true));
+        let max_rows_i64 = i64::try_from(max_rows).unwrap_or(i64::MAX);
 
-        let deleted_by_age = conn
-            .execute(
+        let tx = conn
+            .transaction()
+            .context("failed to begin prune_logs transaction")?;
+
+        let deleted_by_age = if let Some(cutoff) = cutoff {
+            tx.execute(
                 "DELETE FROM request_logs WHERE created_at < ?1",
                 params![cutoff],
             )
-            .context("failed to prune aged request_logs")?;
+            .context("failed to prune aged request_logs")?
+        } else {
+            0
+        };
 
-        let deleted_by_cap = conn
+        let deleted_by_cap = tx
             .execute(
                 "DELETE FROM request_logs
                  WHERE rowid NOT IN (
@@ -553,9 +585,12 @@ impl Database {
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT ?1
                  )",
-                params![max_rows as i64],
+                params![max_rows_i64],
             )
             .context("failed to cap request_logs row count")?;
+
+        tx.commit()
+            .context("failed to commit prune_logs transaction")?;
 
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .context("failed to run WAL truncate checkpoint")?;
@@ -566,7 +601,19 @@ impl Database {
     /// Computes aggregated request statistics for the current UTC day.
     pub fn stats_today(&self) -> Result<DailyStats> {
         let conn = self.lock_conn()?;
-        let today_start = format!("{}T00:00:00", Utc::now().format("%Y-%m-%d"));
+        let today = Utc::now().date_naive();
+        let today_start = today
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is always valid")
+            .and_utc()
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let tomorrow_start = today
+            .succ_opt()
+            .expect("UTC date has a next day")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is always valid")
+            .and_utc()
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
 
         let stats = conn
             .query_row(
@@ -578,8 +625,8 @@ impl Database {
                     COALESCE(SUM(CASE WHEN retries > 0 AND status >= 200 AND status < 300 AND error_code IS NULL THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(retries), 0)
                  FROM request_logs
-                 WHERE created_at >= ?1",
-                params![today_start],
+                 WHERE created_at >= ?1 AND created_at < ?2",
+                params![today_start, tomorrow_start],
                 |row| {
                     Ok(DailyStats {
                         total_requests: row.get::<_, i64>(0)? as u64,
@@ -611,7 +658,7 @@ impl Database {
     /// Inserts or updates a plugin KV entry.
     pub fn kv_set(&self, plugin_id: &str, key: &str, value: &str) -> Result<()> {
         let conn = self.lock_conn()?;
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc_timestamp();
         conn.execute(
             "INSERT INTO plugin_kv (plugin_id, key, value, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -653,6 +700,7 @@ impl Database {
     /// Inserts or updates the cached update check entry for `row.plugin_id`.
     pub fn set_update_cache(&self, row: &UpdateCacheRow) -> Result<()> {
         let conn = self.lock_conn()?;
+        let checked_at = normalize_utc_timestamp(&row.checked_at);
         conn.execute(
             "INSERT INTO update_cache (plugin_id, latest_version, download_url, checked_at, error)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -665,7 +713,7 @@ impl Database {
                 row.plugin_id,
                 row.latest_version,
                 row.download_url,
-                row.checked_at,
+                checked_at,
                 row.error,
             ],
         )

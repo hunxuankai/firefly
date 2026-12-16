@@ -2,7 +2,7 @@
 //! backups, and runtime discovery (`runtime.json`).
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -267,22 +267,35 @@ impl ConfigStore {
             serde_json::to_string_pretty(cfg).context("failed to serialize AppConfig")?;
         let config_path = self.config_path();
 
-        if config_path.exists() {
+        let tmp_path = write_and_sync_temp_file(&config_path, serialized.as_bytes())?;
+
+        let backed_up = if config_path.exists() {
             let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0);
             let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
             let backup_name = format!("config-{nanos:020}-{seq:04}.json");
             let backup_path = backups_dir.join(backup_name);
-            fs::copy(&config_path, &backup_path).with_context(|| {
+            if let Err(err) = fs::copy(&config_path, &backup_path).with_context(|| {
                 format!(
                     "failed to back up {} to {}",
                     config_path.display(),
                     backup_path.display()
                 )
-            })?;
+            }) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            true
+        } else {
+            false
+        };
+
+        rename_temp_file(&tmp_path, &config_path)?;
+
+        if backed_up {
             prune_backups(&backups_dir, MAX_CONFIG_BACKUPS)?;
         }
 
-        atomic_write_file(&config_path, serialized.as_bytes())
+        Ok(())
     }
 }
 
@@ -393,35 +406,81 @@ fn prune_backups(backups_dir: &Path, max_keep: usize) -> Result<()> {
     Ok(())
 }
 
-/// Writes `content` to `<target>.tmp`, calls `sync_all()`, closes the handle,
-/// and replaces `target` safely across POSIX and Windows.
-fn atomic_write_file(target: &Path, content: &[u8]) -> Result<()> {
+/// Writes `content` to `<target>.tmp`, sets `0o600` permissions on Unix, calls
+/// `sync_all()`, and closes the handle before returning the temp file path.
+fn write_and_sync_temp_file(target: &Path, content: &[u8]) -> Result<PathBuf> {
     let mut tmp_os = target.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp_path = PathBuf::from(tmp_os);
 
-    {
-        let mut file = File::create(&tmp_path)
+    let write_result: Result<()> = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts
+            .open(&tmp_path)
             .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("failed to set 0600 permissions on {}", tmp_path.display())
+                })?;
+        }
+
         file.write_all(content)
             .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
         file.sync_all()
             .with_context(|| format!("failed to sync temp file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    if let Err(rename_err) = fs::rename(&tmp_path, target) {
-        // On Windows, replacing an existing file can occasionally fail if the target exists
-        // or is momentarily contested; fall back to remove + rename before surfacing an error.
-        #[cfg(windows)]
-        {
-            if target.exists() {
-                let _ = fs::remove_file(target);
-                if fs::rename(&tmp_path, target).is_ok() {
-                    return Ok(());
-                }
-            }
+    Ok(tmp_path)
+}
+
+#[cfg(windows)]
+fn try_rename(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    let mut last_err = match fs::rename(tmp_path, target) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    // On Windows, replacing an existing file can momentarily fail if an AV scanner
+    // or another reader holds a handle; retry with exponential backoff without ever
+    // deleting `target`.
+    for delay_ms in [10u64, 20, 40, 80, 160] {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        match fs::rename(tmp_path, target) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err,
         }
-        let _ = fs::remove_file(&tmp_path);
+    }
+
+    Err(last_err)
+}
+
+#[cfg(not(windows))]
+fn try_rename(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(tmp_path, target)
+}
+
+/// Atomically renames `tmp_path` onto `target`, cleaning up `tmp_path` on failure
+/// without ever removing `target`.
+fn rename_temp_file(tmp_path: &Path, target: &Path) -> Result<()> {
+    if let Err(rename_err) = try_rename(tmp_path, target) {
+        let _ = fs::remove_file(tmp_path);
         return Err(rename_err).with_context(|| {
             format!(
                 "failed to replace {} with {}",
@@ -430,6 +489,12 @@ fn atomic_write_file(target: &Path, content: &[u8]) -> Result<()> {
             )
         });
     }
-
     Ok(())
+}
+
+/// Writes `content` to `<target>.tmp`, calls `sync_all()`, closes the handle,
+/// and replaces `target` safely across POSIX and Windows.
+fn atomic_write_file(target: &Path, content: &[u8]) -> Result<()> {
+    let tmp_path = write_and_sync_temp_file(target, content)?;
+    rename_temp_file(&tmp_path, target)
 }

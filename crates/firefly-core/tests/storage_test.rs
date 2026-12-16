@@ -1,9 +1,10 @@
-use chrono::{Duration, Utc};
+use chrono::{Duration, SecondsFormat, Utc};
 use firefly_core::config::{
     AppConfig, AuthMode, ConfigStore, RuntimeInfo, SiteConfig, SitePluginBinding,
 };
 use firefly_core::db::{
     AttemptLogRow, Database, LogQueryFilter, PluginExecutionRow, RequestLogRow, UpdateCacheRow,
+    normalize_utc_timestamp,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -142,22 +143,27 @@ fn sqlite_wal_logs_traces_filters_stats_prune_kv_and_update_cache() {
     // 1. Verify WAL journal mode.
     assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
 
-    // 2. Insert requests, attempts, and plugin executions.
-    let now = Utc::now();
+    // 2. Insert requests, attempts, and plugin executions using deterministic timestamps
+    // anchored to today's UTC date to avoid flakiness near UTC midnight.
+    let today_start = Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
 
     let mut r1 = RequestLogRow::stub("req-1", "anyrouter", 200);
     r1.protocol = "anthropic".to_string();
     r1.attempts = 2;
     r1.retries = 1;
     r1.session_id = Some("sess-a".to_string());
-    r1.created_at = (now - Duration::seconds(30)).to_rfc3339();
+    r1.created_at = (today_start + Duration::seconds(1)).to_rfc3339();
     db.insert_request_log(&r1).unwrap();
 
     db.insert_attempt_log(&AttemptLogRow {
         id: None,
         request_id: "req-1".to_string(),
         attempt: 1,
-        started_at: (now - Duration::seconds(30)).to_rfc3339(),
+        started_at: (today_start + Duration::seconds(1)).to_rfc3339(),
         duration_ms: 120,
         connection_phase: Some("response".to_string()),
         reused_socket: Some(false),
@@ -176,7 +182,7 @@ fn sqlite_wal_logs_traces_filters_stats_prune_kv_and_update_cache() {
         id: None,
         request_id: "req-1".to_string(),
         attempt: 2,
-        started_at: (now - Duration::seconds(29)).to_rfc3339(),
+        started_at: (today_start + Duration::seconds(2)).to_rfc3339(),
         duration_ms: 340,
         connection_phase: Some("stream".to_string()),
         reused_socket: Some(true),
@@ -199,7 +205,7 @@ fn sqlite_wal_logs_traces_filters_stats_prune_kv_and_update_cache() {
         duration_ms: 2,
         action: "retry".to_string(),
         error: None,
-        created_at: (now - Duration::seconds(30)).to_rfc3339(),
+        created_at: (today_start + Duration::seconds(1)).to_rfc3339(),
     })
     .unwrap();
 
@@ -209,7 +215,7 @@ fn sqlite_wal_logs_traces_filters_stats_prune_kv_and_update_cache() {
     r2.retries = 2;
     r2.error_code = Some("UPSTREAM_502".to_string());
     r2.session_id = Some("sess-b".to_string());
-    r2.created_at = (now - Duration::seconds(10)).to_rfc3339();
+    r2.created_at = (today_start + Duration::seconds(2)).to_rfc3339();
     db.insert_request_log(&r2).unwrap();
 
     // 3. Verify full request trace.
@@ -278,7 +284,11 @@ fn sqlite_wal_logs_traces_filters_stats_prune_kv_and_update_cache() {
     assert_eq!(paged.len(), 1);
     assert_eq!(paged[0].id, "req-1");
 
-    // 5. Verify stats_today.
+    // 5. Verify stats_today excludes yesterday's rows.
+    let mut yesterday_row = RequestLogRow::stub("req-yesterday", "anyrouter", 200);
+    yesterday_row.created_at = (today_start - Duration::seconds(1)).to_rfc3339();
+    db.insert_request_log(&yesterday_row).unwrap();
+
     let stats = db.stats_today().unwrap();
     assert_eq!(stats.total_requests, 2);
     assert_eq!(stats.success_count, 1);
@@ -289,18 +299,18 @@ fn sqlite_wal_logs_traces_filters_stats_prune_kv_and_update_cache() {
 
     // 6. Verify pruning by retention_days and max_rows + cascade delete.
     let mut old_row = RequestLogRow::stub("req-old", "anyrouter", 200);
-    old_row.created_at = (now - Duration::days(10)).to_rfc3339();
+    old_row.created_at = (today_start - Duration::days(10)).to_rfc3339();
     db.insert_request_log(&old_row).unwrap();
 
     for i in 0..8 {
         let mut r = RequestLogRow::stub(format!("req-extra-{i}"), "anyrouter", 200);
-        r.created_at = (now + Duration::seconds(i as i64 + 1)).to_rfc3339();
+        r.created_at = (today_start + Duration::seconds(10 + i as i64)).to_rfc3339();
         db.insert_request_log(&r).unwrap();
     }
 
-    // Total = 11 rows (1 old + 2 initial + 8 extra). Pruning with 7 days & max 5 rows removes 6.
+    // Total = 12 rows (1 old + 1 yesterday + 2 initial + 8 extra). Pruning with 7 days & max 5 rows removes 7.
     let deleted = db.prune_logs(7, 5).unwrap();
-    assert_eq!(deleted, 6);
+    assert_eq!(deleted, 7);
     let remaining = db.query_logs(&LogQueryFilter::default()).unwrap();
     assert_eq!(remaining.len(), 5);
     // req-1 was pruned, so its trace and cascaded attempt_logs / plugin_executions must be gone.
@@ -337,18 +347,171 @@ fn sqlite_wal_logs_traces_filters_stats_prune_kv_and_update_cache() {
     assert!(!db.kv_delete("auto-retry", "k1").unwrap());
     assert_eq!(db.kv_get("auto-retry", "k1").unwrap(), None);
 
-    // 9. Verify update_cache set / get / list.
+    // 9. Verify update_cache set / get / list (checked_at normalized to UTC millis Z).
     assert!(db.get_update_cache("auto-retry").unwrap().is_none());
+    let raw_checked_at = (today_start + Duration::seconds(5)).to_rfc3339();
     let cache_row = UpdateCacheRow {
         plugin_id: "auto-retry".to_string(),
         latest_version: Some("1.2.0".to_string()),
         download_url: Some("https://github.com/example/plugin.zip".to_string()),
-        checked_at: now.to_rfc3339(),
+        checked_at: raw_checked_at.clone(),
         error: None,
     };
     db.set_update_cache(&cache_row).unwrap();
+    let expected_row = UpdateCacheRow {
+        checked_at: normalize_utc_timestamp(&raw_checked_at),
+        ..cache_row
+    };
     let fetched = db.get_update_cache("auto-retry").unwrap().unwrap();
-    assert_eq!(fetched, cache_row);
+    assert_eq!(fetched, expected_row);
     let listed = db.list_update_cache().unwrap();
-    assert_eq!(listed, vec![cache_row]);
+    assert_eq!(listed, vec![expected_row]);
+}
+
+#[test]
+fn query_logs_since_and_until_support_z_and_offset_formats() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&dir.path().join("data.db")).unwrap();
+
+    // Insert rows using mixed RFC 3339 representations (Z, +00:00, non-UTC offset).
+    let mut r1 = RequestLogRow::stub("req-t1", "anyrouter", 200);
+    r1.created_at = "2026-06-15T10:00:00Z".to_string();
+    db.insert_request_log(&r1).unwrap();
+
+    let mut r2 = RequestLogRow::stub("req-t2", "anyrouter", 200);
+    r2.created_at = "2026-06-15T10:00:00.500+00:00".to_string();
+    db.insert_request_log(&r2).unwrap();
+
+    let mut r3 = RequestLogRow::stub("req-t3", "anyrouter", 200);
+    r3.created_at = "2026-06-15T18:00:01+08:00".to_string(); // 10:00:01.000Z
+    db.insert_request_log(&r3).unwrap();
+
+    let all = db.query_logs(&LogQueryFilter::default()).unwrap();
+    assert_eq!(
+        all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["req-t3", "req-t2", "req-t1"]
+    );
+    assert_eq!(all[0].created_at, "2026-06-15T10:00:01.000Z");
+    assert_eq!(all[1].created_at, "2026-06-15T10:00:00.500Z");
+    assert_eq!(all[2].created_at, "2026-06-15T10:00:00.000Z");
+
+    // Filter using `Z` for `since` and `+00:00` for `until`.
+    let window_z_to_offset = db
+        .query_logs(&LogQueryFilter {
+            since: Some("2026-06-15T10:00:00.250Z".to_string()),
+            until: Some("2026-06-15T10:00:00.750+00:00".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(window_z_to_offset.len(), 1);
+    assert_eq!(window_z_to_offset[0].id, "req-t2");
+
+    // Filter using `+00:00` for `since` and `Z` for `until` (inclusive exact endpoints).
+    let window_offset_to_z = db
+        .query_logs(&LogQueryFilter {
+            since: Some("2026-06-15T10:00:00+00:00".to_string()),
+            until: Some("2026-06-15T10:00:00.500Z".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        window_offset_to_z
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["req-t2", "req-t1"]
+    );
+}
+
+#[test]
+fn stats_today_respects_utc_day_bounds() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&dir.path().join("data.db")).unwrap();
+
+    let today_start = Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    let tomorrow_start = today_start + Duration::days(1);
+
+    // 1ms before today -> excluded
+    let mut before = RequestLogRow::stub("before", "anyrouter", 200);
+    before.created_at =
+        (today_start - Duration::milliseconds(1)).to_rfc3339_opts(SecondsFormat::Millis, false);
+    db.insert_request_log(&before).unwrap();
+
+    // Exact start of today -> included
+    let mut at_start = RequestLogRow::stub("at-start", "anyrouter", 200);
+    at_start.created_at = today_start.to_rfc3339_opts(SecondsFormat::Millis, true);
+    db.insert_request_log(&at_start).unwrap();
+
+    // Inside today (+00:00 format) -> included
+    let mut mid_day = RequestLogRow::stub("mid-day", "anyrouter", 500);
+    mid_day.retries = 1;
+    mid_day.created_at = (today_start + Duration::seconds(5)).to_rfc3339();
+    db.insert_request_log(&mid_day).unwrap();
+
+    // Exact start of tomorrow -> excluded
+    let mut at_tomorrow = RequestLogRow::stub("at-tomorrow", "anyrouter", 200);
+    at_tomorrow.created_at = tomorrow_start.to_rfc3339_opts(SecondsFormat::Millis, true);
+    db.insert_request_log(&at_tomorrow).unwrap();
+
+    let stats = db.stats_today().unwrap();
+    assert_eq!(stats.total_requests, 2);
+    assert_eq!(stats.success_count, 1);
+    assert_eq!(stats.error_count, 1);
+    assert_eq!(stats.retried_requests, 1);
+    assert_eq!(stats.recovered_requests, 0);
+    assert_eq!(stats.total_retries, 1);
+}
+
+#[test]
+fn update_cache_upsert_overwrites_existing_entry() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&dir.path().join("data.db")).unwrap();
+
+    let initial = UpdateCacheRow {
+        plugin_id: "auto-retry".to_string(),
+        latest_version: Some("1.0.0".to_string()),
+        download_url: Some("https://github.com/example/plugin-1.0.0.zip".to_string()),
+        checked_at: "2026-06-15T10:00:00+00:00".to_string(),
+        error: Some("temporary rate limit".to_string()),
+    };
+    db.set_update_cache(&initial).unwrap();
+
+    let first_fetched = db.get_update_cache("auto-retry").unwrap().unwrap();
+    assert_eq!(first_fetched.latest_version.as_deref(), Some("1.0.0"));
+    assert_eq!(first_fetched.checked_at, "2026-06-15T10:00:00.000Z");
+    assert_eq!(first_fetched.error.as_deref(), Some("temporary rate limit"));
+
+    let updated = UpdateCacheRow {
+        plugin_id: "auto-retry".to_string(),
+        latest_version: Some("1.3.0".to_string()),
+        download_url: Some("https://github.com/example/plugin-1.3.0.zip".to_string()),
+        checked_at: "2026-06-15T12:30:00.250Z".to_string(),
+        error: None,
+    };
+    db.set_update_cache(&updated).unwrap();
+
+    let second_fetched = db.get_update_cache("auto-retry").unwrap().unwrap();
+    assert_eq!(second_fetched, updated);
+
+    let listed = db.list_update_cache().unwrap();
+    assert_eq!(listed, vec![updated]);
+}
+
+#[test]
+fn prune_logs_handles_extreme_retention_days_and_max_rows() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&dir.path().join("data.db")).unwrap();
+
+    db.insert_request_log(&RequestLogRow::stub("req-a", "anyrouter", 200))
+        .unwrap();
+    db.insert_request_log(&RequestLogRow::stub("req-b", "anyrouter", 200))
+        .unwrap();
+
+    let deleted = db.prune_logs(u32::MAX, usize::MAX).unwrap();
+    assert_eq!(deleted, 0);
+    assert_eq!(db.query_logs(&LogQueryFilter::default()).unwrap().len(), 2);
 }

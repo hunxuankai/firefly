@@ -1,0 +1,14 @@
+{
+  "name": "firefly-workspace",
+  "private": true,
+  "scripts": {
+    "build:plugins": "node packages/plugin-sdk/scripts/build-plugins.mjs",
+    "build:ui": "pnpm --dir ui build",
+    "test:ui": "pnpm --dir ui test",
+    "test:plugins": "pnpm --dir packages/plugin-sdk test"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

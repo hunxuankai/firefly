@@ -1,0 +1,18 @@
+//! Firefly core proxy engine, storage, live state bus, and Control API.
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_bundled_smoke_test() {
+        assert!(!VERSION.is_empty());
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory SQLite");
+        let val: i64 = conn
+            .query_row("SELECT 1 + 1", [], |row| row.get(0))
+            .expect("query SQLite");
+        assert_eq!(val, 2);
+    }
+}

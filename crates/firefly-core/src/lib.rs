@@ -1,5 +1,8 @@
 //! Firefly core proxy engine, storage, live state bus, and Control API.
 
+pub mod config;
+pub mod db;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]

@@ -6,4 +6,4 @@ dist/
 .local/
 .env
 .env.*
-~/.firefly/
+.firefly/

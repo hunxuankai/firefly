@@ -1,6 +1,6 @@
 //! Incremental Server-Sent Events (SSE) frame parser and output-commitment classifiers.
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -173,7 +173,7 @@ pub(crate) fn format_sse_wire_bytes(event_type: Option<&str>, data: &str) -> Byt
 /// across `\r\n`, `\n`, `\r`, and mixed line endings.
 #[derive(Debug, Default)]
 pub struct SseFrameParser {
-    buf: Vec<u8>,
+    buf: BytesMut,
     scan_pos: usize,
     line_start: usize,
     seen_non_empty_line: bool,
@@ -218,11 +218,11 @@ impl SseFrameParser {
             }
             match self.scan_next_frame(is_eof) {
                 FrameScan::SkipLeadingBlank(end) => {
-                    self.buf.drain(..end);
+                    self.buf.advance(end);
                     self.reset_scan_state();
                 }
                 FrameScan::Frame(end) => {
-                    let raw_bytes: Vec<u8> = self.buf.drain(..end).collect();
+                    let raw_bytes = self.buf.split_to(end).freeze();
                     self.reset_scan_state();
                     frames.push(parse_frame(raw_bytes));
                 }
@@ -288,7 +288,7 @@ impl SseFrameParser {
     }
 }
 
-fn parse_frame(raw_bytes: Vec<u8>) -> SseFrame {
+fn parse_frame(raw_bytes: Bytes) -> SseFrame {
     let text = String::from_utf8_lossy(&raw_bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
 
@@ -328,7 +328,7 @@ fn parse_frame(raw_bytes: Vec<u8>) -> SseFrame {
     };
 
     SseFrame {
-        raw: Bytes::from(raw_bytes),
+        raw: raw_bytes,
         event_type,
         data,
         json,

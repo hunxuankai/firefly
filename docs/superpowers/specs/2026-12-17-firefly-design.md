@@ -1,17 +1,17 @@
-# RelayDeck（灵桥代理）架构与功能设计规格
+# Firefly（萤火）架构与功能设计规格
 
 - **日期**：2026-12-17
-- **英文名 / 仓库名**：`RelayDeck` / `relaydeck`
-- **中文名**：灵桥代理
-- **CLI 命令**：`relaydeck`
-- **项目路径**：`D:\Kai\Project\Rust\relaydeck`
-- **本地数据目录**：`~/.relaydeck/`（Windows：`%USERPROFILE%\.relaydeck\`）
+- **英文名 / 仓库名**：`Firefly` / `firefly`
+- **中文名**：萤火
+- **CLI 命令**：`firefly`
+- **项目路径**：`D:\Kai\Project\Rust\firefly`
+- **本地数据目录**：`~/.firefly/`（Windows：`%USERPROFILE%\.firefly\`）
 
 ---
 
 ## 1. 产品定位与设计目标
 
-RelayDeck（灵桥代理）是一款面向 AI 编程客户端与通用 LLM 客户端的**可编程多站点本地代理基座**，采用常驻系统托盘的桌面软件形态。
+Firefly（萤火）是一款面向 AI 编程客户端与通用 LLM 客户端的**可编程多站点本地代理基座**，采用常驻系统托盘的桌面软件形态。
 
 ### 核心目标
 1. **多站点三协议基座**：原生感知并代理 OpenAI（Chat Completions & Responses）、Anthropic Messages、Google Gemini 三家协议，默认同协议转发，并为插件提供跨协议子请求与流式事件构造能力。
@@ -37,7 +37,7 @@ RelayDeck（灵桥代理）是一款面向 AI 编程客户端与通用 LLM 客�
           │  http://127.0.0.1:<port>[/s/<site-id>]/...
           ▼
 ┌───────────────────────────────────────────────────────────────────┐
-│  Rust 核心引擎 (relaydeck-core, Tokio + Axum + Hyper + SQLite)    │
+│  Rust 核心引擎 (firefly-core, Tokio + Axum + Hyper + SQLite)    │
 │  ├─ 1. 路由与协议感知层                                            │
 │  │     · /s/<site-id>/* 显式路由 + /* 默认激活站点路由             │
 │  │     · OpenAI / Anthropic / Gemini 协议与端点识别                │
@@ -49,7 +49,7 @@ RelayDeck（灵桥代理）是一款面向 AI 编程客户端与通用 LLM 客�
 │  │     · 上游空闲超时（排除重试等待与客户端背压）                  │
 │  │     · 自动解压 gzip/deflate/br + HTML-on-200 校验               │
 │  │     · 帧间 SSE ping 保活 + 客户端断开即时取消传播               │
-│  ├─ 3. 插件运行时 (relaydeck-plugins, 内嵌 QuickJS 池)             │
+│  ├─ 3. 插件运行时 (firefly-plugins, 内嵌 QuickJS 池)             │
 │  │     · 静态路径预过滤（未命中零拷贝透传，不进 JS）               │
 │  │     · 6 钩子调度 + 版本化 ctx 宿主能力桥 + 超时/异常隔离        │
 │  │     · ZIP 打包导入 + GitHub HTTPS 安装/异步更新/原子回滚        │
@@ -61,7 +61,7 @@ RelayDeck（灵桥代理）是一款面向 AI 编程客户端与通用 LLM 客�
 └────────────────┬────────────────────────────────┬─────────────────┘
                  │                                │
      ┌───────────▼───────────┐        ┌───────────▼───────────┐
-     │  Tauri 2 桌面控制台    │        │  relaydeck CLI        │
+     │  Tauri 2 桌面控制台    │        │  firefly CLI        │
      │  (React + Tailwind)   │        │  (--json + 表格输出)   │
      │  关闭窗口即 destroy()  │        │  + 配套 SKILL.md       │
      │  释放全部 WebView2 内存│        └───────────────────────┘
@@ -71,13 +71,13 @@ RelayDeck（灵桥代理）是一款面向 AI 编程客户端与通用 LLM 客�
 ### 2.2 代码仓库目录规划
 
 ```text
-D:\Kai\Project\Rust\relaydeck\
+D:\Kai\Project\Rust\firefly\
 ├── Cargo.toml                         # Rust Workspace
 ├── package.json / pnpm-workspace.yaml # 前端与插件 SDK / 内置插件构建
 ├── crates/
-│   ├── relaydeck-core/                # 代理网关、流式可靠性引擎、SQLite、LiveState、Control API
-│   ├── relaydeck-plugins/             # QuickJS 池、宿主能力桥、包管理器、GitHub HTTPS 更新器
-│   └── relaydeck-cli/                 # 独立 CLI 工具（面向人类与 Agent Harness）
+│   ├── firefly-core/                # 代理网关、流式可靠性引擎、SQLite、LiveState、Control API
+│   ├── firefly-plugins/             # QuickJS 池、宿主能力桥、包管理器、GitHub HTTPS 更新器
+│   └── firefly-cli/                 # 独立 CLI 工具（面向人类与 Agent Harness）
 ├── src-tauri/                         # Tauri 2 壳：系统托盘、窗口按需创建与 destroy、拉起 core
 ├── ui/                                # React 19 + TypeScript + Tailwind CSS 桌面控制台
 ├── packages/
@@ -87,7 +87,7 @@ D:\Kai\Project\Rust\relaydeck\
 │   ├── codex-compat/                  # Codex 协议兼容
 │   └── anyrouter-websearch/           # AnyRouter 搜索复活
 ├── skill/
-│   └── relaydeck/SKILL.md             # 供 Agent Harness 使用的官方 Skill
+│   └── firefly/SKILL.md             # 供 Agent Harness 使用的官方 Skill
 └── docs/superpowers/specs/            # 设计规格文档
 ```
 
@@ -99,8 +99,8 @@ D:\Kai\Project\Rust\relaydeck\
 - **显式站点路由**：`http://127.0.0.1:<port>/s/<site-id>/<upstream-path>`
   - 代理剥离 `/s/<site-id>` 前缀后，将 `<upstream-path>` 与原 query 拼接至目标站点的 `baseUrl`。
 - **默认激活站点路由**：`http://127.0.0.1:<proxyPort>/<upstream-path>`
-  - 当路径不以 `/s/` 和 `/__relaydeck/health`（轻量健康探针）开头时，自动路由到当前设为「默认激活」的站点，允许用户在控制台或托盘一键切换默认站点而不修改客户端配置。
-- **独立 Control API 监听**：Control API 监听独立回环端口（默认代理端口 `17890`，Control API 端口 `17891`），与代理流量彻底隔离、绝不与上游 `/api/v1/*` 路径冲突；启动时将实际端口与令牌写入 `~/.relaydeck/runtime.json` 供 UI 与 CLI 自动发现。
+  - 当路径不以 `/s/` 和 `/__firefly/health`（轻量健康探针）开头时，自动路由到当前设为「默认激活」的站点，允许用户在控制台或托盘一键切换默认站点而不修改客户端配置。
+- **独立 Control API 监听**：Control API 监听独立回环端口（默认代理端口 `17890`，Control API 端口 `17891`），与代理流量彻底隔离、绝不与上游 `/api/v1/*` 路径冲突；启动时将实际端口与令牌写入 `~/.firefly/runtime.json` 供 UI 与 CLI 自动发现。
 - **鉴权头策略**：每个站点可配置「使用站点保存的 API Key（覆盖或补齐客户端凭据）」或「透传客户端自带的 `Authorization` / `x-api-key` / `x-goog-api-key` 头」。
 - **协议自动识别**：按路径与请求结构标记请求协议类型（供插件 `protocols` 过滤与日志统计）：
   - `anthropic`：`/v1/messages`、`/v1/messages/count_tokens` 等
@@ -152,7 +152,7 @@ D:\Kai\Project\Rust\relaydeck\
   "name": "AnyRouter WebSearch",
   "displayName": "AnyRouter 搜索复活",
   "description": "拦截 Anthropic 原生 web_search_20250305 请求，复用同站点凭据调用 Gemini google_search 并封装为标准 Anthropic SSE 流返回。",
-  "author": "RelayDeck",
+  "author": "Firefly",
   "tags": ["anthropic", "gemini", "anyrouter", "websearch"],
   "protocols": ["anthropic"],
   "match": {
@@ -225,7 +225,7 @@ D:\Kai\Project\Rust\relaydeck\
   - 优先查询 GitHub Releases API（`https://api.github.com/repos/<owner>/<repo>/releases/latest`）拉取插件 ZIP 资产；若无 Release 资产则回退拉取默认分支对应路径的 `manifest.json` 与 `index.js`（走 `raw.githubusercontent.com`）。
   - 自动复用系统设置的代理；用户在设置中可选填写 GitHub PAT（仅用于私有仓库或避免匿名 60 次/小时限频）。
   - **异步非阻塞更新检查**：用户进入「插件中心」页面时，前端仅立即渲染本地已安装列表，同时触发后台接口 `POST /api/v1/plugins/check-updates`（带 10 分钟内存缓存防抖、最多 4 路并发、单源 8 秒超时）；结果通过 SSE 或异步轮询逐个回传，在对应插件卡片上静默亮起「发现新版本」徽标，绝不阻塞页面或造成卡顿。
-  - **原子更新与一键回滚**：更新前将旧版本备份至 `~/.relaydeck/plugin-backups/<id>/<old-version>/`，替换后热重载；若异常可一键回滚。
+  - **原子更新与一键回滚**：更新前将旧版本备份至 `~/.firefly/plugin-backups/<id>/<old-version>/`，替换后热重载；若异常可一键回滚。
 
 ---
 
@@ -273,7 +273,7 @@ D:\Kai\Project\Rust\relaydeck\
 ## 6. 可扩展 Control API、Agent Harness CLI 与「防卡死」状态反馈
 
 ### 6.1 版本化本地 Control API（`/api/v1/*`）
-仅监听 `127.0.0.1:<controlPort>`（默认 `17891`），所有请求需携带 `~/.relaydeck/runtime.json` 中的 Bearer Token（Tauri UI 与本地 CLI 自动发现端口与令牌）：
+仅监听 `127.0.0.1:<controlPort>`（默认 `17891`），所有请求需携带 `~/.firefly/runtime.json` 中的 Bearer Token（Tauri UI 与本地 CLI 自动发现端口与令牌）：
 
 | 分组 | 端点 | 用途 |
 | :--- | :--- | :--- |
@@ -285,30 +285,30 @@ D:\Kai\Project\Rust\relaydeck\
 | 日志诊断 | `GET /api/v1/logs`、`GET /api/v1/logs/:reqId`、`DELETE /api/v1/logs` | 多维度检索历史请求、单条请求完整插件轨迹与每次尝试诊断（全自动脱敏） |
 | 调试回放 | `POST /api/v1/debug/validate-plugin`、`POST /api/v1/debug/replay`、`POST /api/v1/debug/test-pipeline` | 校验本地插件目录/ZIP、重放历史脱敏请求或构造测试请求跑目标站点插件链 |
 
-### 6.2 Agent Harness CLI（`relaydeck`）与配套 Skill
+### 6.2 Agent Harness CLI（`firefly`）与配套 Skill
 
 所有命令支持人类可读表格和 `--json` 结构化输出，退出码规范（`0` 成功、非 `0` 附结构化错误 JSON）：
 
 - **排障命令**：
-  - `relaydeck status [--json]`：内核状态、内存、活跃请求与默认站点
-  - `relaydeck live [--watch] [--json]`：查看/持续订阅当前在途请求与重试进度
-  - `relaydeck logs [--site X] [--status 429] [--plugin Y] [--session ID] [--limit 50] [--json]`
-  - `relaydeck trace <request-id> [--json]`：查看单条请求的完整插件执行链、每次尝试连接阶段/耗时/上游状态/错误分类
+  - `firefly status [--json]`：内核状态、内存、活跃请求与默认站点
+  - `firefly live [--watch] [--json]`：查看/持续订阅当前在途请求与重试进度
+  - `firefly logs [--site X] [--status 429] [--plugin Y] [--session ID] [--limit 50] [--json]`
+  - `firefly trace <request-id> [--json]`：查看单条请求的完整插件执行链、每次尝试连接阶段/耗时/上游状态/错误分类
 - **站点与插件管理**：
-  - `relaydeck site list|show|probe|activate ...`
-  - `relaydeck plugin list|show|reload|enable|disable|install|pack|check-updates|update|rollback ...`
+  - `firefly site list|show|probe|activate ...`
+  - `firefly plugin list|show|reload|enable|disable|install|pack|check-updates|update|rollback ...`
 - **插件开发与自服务闭环**：
-  - `relaydeck sdk overview|types|schema|examples [id] [--json]`：Agent 无需猜 API，直接拿到当前版本准确类型与范例
-  - `relaydeck plugin scaffold <dir> --id <id> --protocol <p>`：生成完整 TS 插件工程与构建配置
-  - `relaydeck plugin validate <path> [--json]`：静态校验 `manifest.json`、权限、JS 语法并在 QuickJS 沙箱试加载
-  - `relaydeck debug test --site <id> --request <file.json> [--json]` / `relaydeck debug replay <request-id> [--site <id>] [--json]`
+  - `firefly sdk overview|types|schema|examples [id] [--json]`：Agent 无需猜 API，直接拿到当前版本准确类型与范例
+  - `firefly plugin scaffold <dir> --id <id> --protocol <p>`：生成完整 TS 插件工程与构建配置
+  - `firefly plugin validate <path> [--json]`：静态校验 `manifest.json`、权限、JS 语法并在 QuickJS 沙箱试加载
+  - `firefly debug test --site <id> --request <file.json> [--json]` / `firefly debug replay <request-id> [--site <id>] [--json]`
 - **Skill 安装**：
-  - `relaydeck skill install [--target claude|agents]`：将 `skill/relaydeck/SKILL.md` 安装到用户技能目录，教导 Claude Code / Codex 何时以及如何使用上述命令查错与写插件。
+  - `firefly skill install [--target claude|agents]`：将 `skill/firefly/SKILL.md` 安装到用户技能目录，教导 Claude Code / Codex 何时以及如何使用上述命令查错与写插件。
 
 ### 6.3 「防卡死」四层实时状态反馈
 1. **SSE 协议保活**：等待重试期间定时向客户端发送合规 `ping` 帧，避免空闲断连，**绝不伪造模型正文**。
 2. **托盘动态状态**：有在途重试时托盘图标切换动态徽标，悬停显示站点、重试序号 `#N`、倒计时、累计耗时与限流分类。
-3. **终端状态栏联动文件**：有在途活动时原子更新 `~/.relaydeck/live-status.json`（空闲时写入空活动状态），供 Claude Code 的 `statusLine` 等终端工具以零开销读取并直接显示 `⟳ anyrouter 重试 #3 (18s · 429)`。
+3. **终端状态栏联动文件**：有在途活动时原子更新 `~/.firefly/live-status.json`（空闲时写入空活动状态），供 Claude Code 的 `statusLine` 等终端工具以零开销读取并直接显示 `⟳ anyrouter 重试 #3 (18s · 429)`。
 4. **桌面实时在途面板**：主窗口顶部固定展示在途请求进度条与倒计时，支持一键「立即重试」或「中止」。
 
 ---
@@ -324,7 +324,7 @@ D:\Kai\Project\Rust\relaydeck\
 4. **日志 & 诊断（Logs）**：虚拟滚动列表 + 多维筛选；点击展开全链路时间线抽屉（插件耗时/决策 + 每次尝试的 `connectionPhase`、`reusedSocket`、`upstreamStatus`、`lastUpstreamEvent`、`rateLimitKind`、会话窗口标题）+ 一键回放。
 5. **系统设置（Settings）**：代理端口、默认上游代理、**关闭窗口销毁 WebView2 轻量模式开关（默认开启）**、开机自启、可选 GitHub Token、日志保留策略、一键安装 Agent Skill。
 
-### 7.2 本地存储布局（`~/.relaydeck/`）
+### 7.2 本地存储布局（`~/.firefly/`）
 - `config.json`：全局设置、站点列表、默认激活站点、各站点插件链与配置（原子写入 + `backups/` 保留最近 5 份）
 - `plugins/<plugin-id>/`：用户安装的外部插件或覆盖更新后的插件
 - `plugin-backups/<plugin-id>/<version>/`：更新前自动备份，支持一键回滚
@@ -348,5 +348,5 @@ D:\Kai\Project\Rust\relaydeck\
    - `anyrouter-websearch`：普通请求零干扰透传、`web_search_20250305` 转调 Mock Gemini `google_search`、重定向还原与超时降级、标准 Anthropic SSE 事件流格式验证。
 3. **分发、CLI 与前端测试**：
    - ZIP 打包/SHA-256 校验/导入与 Mock GitHub HTTPS 异步更新检查 + 回滚；
-   - `relaydeck` CLI `--json` 契约测试与 `sdk` 自文档输出校验；
+   - `firefly` CLI `--json` 契约测试与 `sdk` 自文档输出校验；
    - UI 核心组件与 `configSchema` 动态表单渲染单元测试、Tauri 构建与窗口销毁后后台内存验证。

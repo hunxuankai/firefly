@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://firefly.local/schemas/plugin-manifest.schema.json",
+  "title": "Firefly Plugin Manifest",
+  "description": "Declarative metadata, static routing matcher, lifecycle hooks, host capability permissions, and configuration schema for a Firefly QuickJS plugin.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifestVersion",
+    "id",
+    "version",
+    "name",
+    "displayName",
+    "description",
+    "protocols"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference URI for editor validation and autocompletion."
+    },
+    "manifestVersion": {
+      "const": 1,
+      "type": "integer",
+      "description": "Manifest format version. Must be 1."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Unique lowercase slug identifier for the plugin (must match the plugin directory name)."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+      "description": "SemVer 2.0.0 version string (e.g. \"1.0.0\")."
+    },
+    "minHostVersion": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+      "description": "Optional minimum compatible Firefly host SemVer version (e.g. \"0.1.0\")."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Canonical non-empty plugin name (typically English)."
+    },
+    "displayName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Required Chinese display name shown in the Firefly desktop UI and CLI (中文显示名称)."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Required Chinese description explaining what the plugin does (中文功能描述)."
+    },
+    "author": {
+      "type": "string",
+      "description": "Optional plugin author name or organization."
+    },
+    "tags": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true,
+      "description": "Optional categorization and search tags."
+    },
+    "protocols": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["openai", "anthropic", "gemini", "*"]
+      },
+      "description": "Non-empty list of AI API protocols this plugin applies to. Use \"*\" to match all protocols."
+    },
+    "match": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional pure in-memory static pre-filter evaluated in Rust before entering QuickJS.",
+      "properties": {
+        "methods": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Case-insensitive HTTP methods to match (e.g. [\"POST\"]). Empty matches all methods."
+        },
+        "pathPrefixes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "URL path prefixes (matched before query/fragment, e.g. [\"/v1/messages\"]). Empty matches all paths."
+        }
+      }
+    },
+    "hooks": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "onRequest",
+          "classifyAttempt",
+          "onResponseHeaders",
+          "onSseEvent",
+          "onResponseBody",
+          "onEnrichDiagnostics"
+        ]
+      },
+      "description": "Lifecycle hooks implemented by the plugin. Undeclared hooks will not be dispatched."
+    },
+    "permissions": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "upstream_fetch",
+          "site_auth_delegate",
+          "storage",
+          "fs_read_whitelist"
+        ]
+      },
+      "description": "Host capability permissions requested by the plugin."
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "repo"],
+      "description": "Optional upstream repository metadata for GitHub plugin distribution and update checks.",
+      "properties": {
+        "type": {
+          "const": "github",
+          "type": "string",
+          "description": "Repository provider type. Currently only \"github\" is supported."
+        },
+        "repo": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "GitHub repository identifier in \"owner/repo\" format."
+        },
+        "subdir": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional subdirectory within the repository where the plugin root lives."
+        }
+      }
+    },
+    "configSchema": {
+      "type": "object",
+      "default": {},
+      "description": "JSON Schema object describing the plugin's runtime configuration."
+    },
+    "defaultConfig": {
+      "type": "object",
+      "default": {},
+      "description": "Default configuration object deep-merged under global and per-site configuration overrides."
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "@firefly/plugin-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TypeScript SDK, JSON Schema manifest validator, and esbuild build pipeline for Firefly QuickJS plugins",
+  "type": "module",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts"
+    },
+    "./manifest.schema.json": "./manifest.schema.json"
+  },
+  "files": [
+    "index.d.ts",
+    "manifest.schema.json",
+    "tsconfig.json",
+    "scripts/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test test/sdk.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

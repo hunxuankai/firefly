@@ -1,0 +1,117 @@
+{
+  "$schema": "../../packages/plugin-sdk/manifest.schema.json",
+  "manifestVersion": 1,
+  "id": "codex-compat",
+  "version": "1.0.0",
+  "minHostVersion": "0.1.0",
+  "name": "Codex Compat",
+  "displayName": "Codex 协议兼容",
+  "description": "完整迁移 codex-api-compat 能力：原样保留加密推理上下文、/responses 路径补齐、invalid_encrypted_content 独立有界重试、错误体与 SSE 终态帧归一化、自动关联本机 Codex 会话窗口标题与密文诊断。",
+  "author": "Firefly",
+  "tags": ["openai", "codex", "responses", "compat"],
+  "protocols": ["openai"],
+  "hooks": [
+    "onRequest",
+    "classifyAttempt",
+    "onResponseHeaders",
+    "onSseEvent",
+    "onResponseBody",
+    "onEnrichDiagnostics"
+  ],
+  "permissions": ["fs_read_whitelist"],
+  "repository": {
+    "type": "github",
+    "repo": "hunxuankai/firefly",
+    "subdir": "plugins/codex-compat"
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "rewriteResponsesPath": {
+        "type": "boolean",
+        "title": "自动补齐 /v1/responses 路径",
+        "description": "将客户端发送的 /responses 与 /responses/... 路径自动重写为 /v1/responses...，且绝不改动请求体字节。",
+        "default": true
+      },
+      "maxEncryptedContentRetries": {
+        "type": "integer",
+        "title": "加密内容最大原样重试次数",
+        "description": "当 POST /v1/responses 返回 invalid_encrypted_content 或密文校验/解密失败时的独立有界重试上限；设为 0 表示禁用加密内容重试。",
+        "minimum": 0,
+        "default": 2
+      },
+      "retryDelayMs": {
+        "type": "integer",
+        "title": "重试等待间隔（毫秒）",
+        "description": "上游未提供有效正数 Retry-After 响应头时，加密内容重试的默认等待时长（毫秒）。",
+        "minimum": 0,
+        "default": 3000
+      },
+      "maxRetries": {
+        "type": ["integer", "null"],
+        "title": "共享总重试上限",
+        "description": "可选的单次请求跨桶总重试上限；留空（null）表示仅受各桶上限约束，设为 0 表示禁止重试。",
+        "minimum": 0,
+        "default": null
+      },
+      "heartbeatIntervalMs": {
+        "type": "integer",
+        "title": "SSE 心跳保活间隔（毫秒）",
+        "description": "等待重试或等待上游响应期间向 Responses 流式客户端发送 ping 心跳帧的间隔（毫秒）。",
+        "minimum": 0,
+        "default": 15000
+      },
+      "upstreamIdleTimeoutMs": {
+        "type": "integer",
+        "title": "上游空闲超时（毫秒）",
+        "description": "单次上游尝试期间允许无进展数据的最大等待时间（毫秒）。",
+        "minimum": 0,
+        "default": 300000
+      },
+      "rejectHtmlOn200": {
+        "type": "boolean",
+        "title": "拦截 HTTP 200 HTML 假成功响应",
+        "description": "在 Responses 路由上，若上游返回 2xx 且 Content-Type 为 text/html 或 application/xhtml+xml，转为 502 upstream_protocol_error。",
+        "default": true
+      },
+      "normalizeNumericErrorCode": {
+        "type": "boolean",
+        "title": "归一化数字型错误码",
+        "description": "将 JSON 错误体或 SSE 终态错误帧中的数字型 error.code 转为字符串，避免严格客户端反序列化失败。",
+        "default": true
+      },
+      "convertSseErrorsToResponseFailed": {
+        "type": "boolean",
+        "title": "转换 SSE error 帧为 response.failed",
+        "description": "将上游 SSE 流中的 event: error 帧规范化转换为 Responses API 标准的 event: response.failed 终态帧。",
+        "default": true
+      },
+      "resolveSessionTitles": {
+        "type": "boolean",
+        "title": "自动关联 Codex 会话窗口标题",
+        "description": "根据请求头中的 thread-id / session-id / session_id UUID，从白名单内的本机 session_index.jsonl 解析并清洗会话标题。",
+        "default": true
+      },
+      "sessionIndexPath": {
+        "type": "string",
+        "title": "Codex 会话索引文件路径",
+        "description": "本机 Codex 会话索引 JSONL 文件路径（受 fs_read_whitelist 权限限制，默认 ~/.codex/session_index.jsonl）。",
+        "default": "~/.codex/session_index.jsonl"
+      }
+    }
+  },
+  "defaultConfig": {
+    "rewriteResponsesPath": true,
+    "maxEncryptedContentRetries": 2,
+    "retryDelayMs": 3000,
+    "maxRetries": null,
+    "heartbeatIntervalMs": 15000,
+    "upstreamIdleTimeoutMs": 300000,
+    "rejectHtmlOn200": true,
+    "normalizeNumericErrorCode": true,
+    "convertSseErrorsToResponseFailed": true,
+    "resolveSessionTitles": true,
+    "sessionIndexPath": "~/.codex/session_index.jsonl"
+  }
+}

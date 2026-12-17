@@ -1,6 +1,1406 @@
 //! Firefly embedded QuickJS plugin runtime, host capabilities, and plugin distribution.
 
+pub mod bridge;
+pub mod builtin;
+pub mod manifest;
+pub mod protocols_js;
+pub mod runtime;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow};
+use async_trait::async_trait;
+use bytes::Bytes;
+use firefly_core::config::{AppConfig, SiteConfig};
+use firefly_core::hooks::{
+    AttemptDecision, AttemptFailureInput, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    DEFAULT_UPSTREAM_IDLE_TIMEOUT_MS, DiagnosticsEnrichment, DiagnosticsInput, HookContextInfo,
+    HookResult, PluginDispatcher, PluginExecutionRecord, RequestHookAction, RequestHookInput,
+    ResponseBodyAction, ResponseHeadersAction, SseEventAction, SynthesizedSseEvent,
+};
+use firefly_core::protocol::detect_protocol;
+use firefly_core::sse::SseFrame;
+use serde_json::{Map, Value, json};
+
+use crate::bridge::{BridgeDeps, HookBridgeState};
+use crate::builtin::builtin_plugins;
+use crate::manifest::{LoadedPlugin, PluginManifest, PluginSource};
+use crate::runtime::{DEFAULT_POOL_SIZE, PoolMetrics, QuickJsPool};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Deep-merges two JSON values (`overlay` takes precedence over `base`).
+pub fn deep_merge_json(base: &Value, overlay: &Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(base_map), Value::Object(overlay_map)) => {
+            let mut merged = base_map.clone();
+            for (k, v) in overlay_map {
+                if let Some(existing) = merged.get(k) {
+                    merged.insert(k.clone(), deep_merge_json(existing, v));
+                } else {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(merged)
+        }
+        (_, Value::Null) => base.clone(),
+        (_, other) => other.clone(),
+    }
+}
+
+/// Manages loaded plugins, directory hot-reload, QuickJS pool dispatch, and [`PluginDispatcher`].
+#[derive(Clone)]
+pub struct PluginManager {
+    plugins: Arc<RwLock<HashMap<String, LoadedPlugin>>>,
+    pool: Arc<QuickJsPool>,
+    config: Arc<RwLock<AppConfig>>,
+    deps: BridgeDeps,
+    plugins_dir: PathBuf,
+}
+
+impl PluginManager {
+    /// Creates a [`PluginManager`] with a default [`QuickJsPool`] (size 2), loads embedded built-ins,
+    /// and scans `plugins_dir` for user plugins (which override built-ins by ID).
+    pub async fn new(
+        plugins_dir: PathBuf,
+        config: Arc<RwLock<AppConfig>>,
+        deps: BridgeDeps,
+    ) -> Result<Self> {
+        let pool = Arc::new(QuickJsPool::new(DEFAULT_POOL_SIZE).await?);
+        Self::with_pool(plugins_dir, config, deps, pool).await
+    }
+
+    /// Creates a [`PluginManager`] backed by a caller-provided [`QuickJsPool`].
+    pub async fn with_pool(
+        plugins_dir: PathBuf,
+        config: Arc<RwLock<AppConfig>>,
+        deps: BridgeDeps,
+        pool: Arc<QuickJsPool>,
+    ) -> Result<Self> {
+        let manager = Self {
+            plugins: Arc::new(RwLock::new(HashMap::new())),
+            pool,
+            config,
+            deps,
+            plugins_dir,
+        };
+        manager.reload_all()?;
+        Ok(manager)
+    }
+
+    /// Returns the filesystem directory scanned for user-installed plugins.
+    pub fn plugins_dir(&self) -> &Path {
+        &self.plugins_dir
+    }
+
+    /// Returns a reference to the shared host bridge dependencies.
+    pub fn deps(&self) -> &BridgeDeps {
+        &self.deps
+    }
+
+    /// Lists all currently loaded plugins sorted by plugin ID.
+    pub fn list_plugins(&self) -> Vec<LoadedPlugin> {
+        let guard = self
+            .plugins
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut list: Vec<LoadedPlugin> = guard.values().cloned().collect();
+        list.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+        list
+    }
+
+    /// Fetches a loaded plugin by ID.
+    pub fn get_plugin(&self, id: &str) -> Option<LoadedPlugin> {
+        let guard = self
+            .plugins
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.get(id).cloned()
+    }
+
+    /// Registers or replaces a plugin directly in memory (useful for tests and programmatic embeds).
+    pub fn register_in_memory_plugin(&self, plugin: LoadedPlugin) {
+        let mut guard = self
+            .plugins
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.insert(plugin.manifest.id.clone(), plugin);
+    }
+
+    /// Reloads all built-in plugins and scans `plugins_dir` for user overrides and local plugins.
+    pub fn reload_all(&self) -> Result<()> {
+        let mut loaded: HashMap<String, LoadedPlugin> = HashMap::new();
+        let mut builtin_ids: HashSet<String> = HashSet::new();
+
+        for builtin in builtin_plugins() {
+            builtin_ids.insert(builtin.manifest.id.clone());
+            loaded.insert(builtin.manifest.id.clone(), builtin);
+        }
+
+        if self.plugins_dir.exists() {
+            let entries = fs::read_dir(&self.plugins_dir).with_context(|| {
+                format!(
+                    "failed to read plugins directory {}",
+                    self.plugins_dir.display()
+                )
+            })?;
+
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                match load_plugin_from_dir(&path, &builtin_ids) {
+                    Ok(plugin) => {
+                        loaded.insert(plugin.manifest.id.clone(), plugin);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            dir = %path.display(),
+                            error = %err,
+                            "skipping invalid plugin directory during reload_all"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut guard = self
+            .plugins
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *guard = loaded;
+        Ok(())
+    }
+
+    /// Reloads a single plugin by ID from `plugins_dir/<id>` (falling back to built-in if removed).
+    pub fn reload_plugin(&self, id: &str) -> Result<()> {
+        let builtin_map: HashMap<String, LoadedPlugin> = builtin_plugins()
+            .into_iter()
+            .map(|p| (p.manifest.id.clone(), p))
+            .collect();
+        let builtin_ids: HashSet<String> = builtin_map.keys().cloned().collect();
+
+        let dir = self.plugins_dir.join(id);
+        let updated = if dir.is_dir() {
+            let plugin = load_plugin_from_dir(&dir, &builtin_ids)?;
+            if plugin.manifest.id != id {
+                return Err(anyhow!(
+                    "plugin directory '{}' contains manifest with mismatched id '{}'",
+                    id,
+                    plugin.manifest.id
+                ));
+            }
+            Some(plugin)
+        } else {
+            builtin_map.get(id).cloned()
+        };
+
+        let mut guard = self
+            .plugins
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match updated {
+            Some(plugin) => {
+                guard.insert(id.to_string(), plugin);
+                Ok(())
+            }
+            None => {
+                guard.remove(id);
+                Err(anyhow!("plugin '{id}' not found in plugins_dir or built-ins"))
+            }
+        }
+    }
+
+    /// Returns a snapshot of QuickJS worker pool metrics.
+    pub fn pool_metrics(&self) -> PoolMetrics {
+        self.pool.metrics()
+    }
+
+    /// Validates both the manifest schema and JS code loadability inside QuickJS.
+    pub async fn validate_plugin_source(
+        &self,
+        manifest: &PluginManifest,
+        code: &str,
+    ) -> Result<()> {
+        manifest.validate(VERSION)?;
+        self.pool.validate_plugin_code(&manifest.id, code).await
+    }
+
+    /// Resolves enabled plugins and merged configs for `site` in exact configured binding order.
+    fn resolve_active_chain(&self, site: &SiteConfig) -> Vec<(LoadedPlugin, Value)> {
+        let (disabled_plugins, global_plugin_configs) = {
+            let cfg = self
+                .config
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (cfg.disabled_plugins.clone(), cfg.plugin_configs.clone())
+        };
+        let disabled: HashSet<&str> = disabled_plugins.iter().map(String::as_str).collect();
+
+        let plugins_guard = self
+            .plugins
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        let mut chain = Vec::new();
+        for binding in &site.plugins {
+            if !binding.enabled || disabled.contains(binding.plugin_id.as_str()) {
+                continue;
+            }
+            let Some(plugin) = plugins_guard.get(&binding.plugin_id) else {
+                continue;
+            };
+            let merged = merge_plugin_config(
+                &plugin.manifest.default_config,
+                global_plugin_configs.get(&binding.plugin_id),
+                &binding.config,
+            );
+            chain.push((plugin.clone(), merged));
+        }
+
+        chain
+    }
+
+    fn make_bridge_state(&self, plugin: &LoadedPlugin, ctx: &HookContextInfo) -> HookBridgeState {
+        let mut deps = self.deps.clone();
+        if let Ok(cfg) = self.config.read()
+            && cfg.default_proxy_url.is_some()
+        {
+            deps.global_proxy = cfg.default_proxy_url.clone();
+        }
+        HookBridgeState {
+            plugin_id: plugin.manifest.id.clone(),
+            permissions: plugin.manifest.permissions.iter().cloned().collect(),
+            site: ctx.site.clone(),
+            request_id: ctx.request_id.clone(),
+            protocol: ctx.protocol,
+            cancel: ctx.cancel.clone(),
+            deps,
+        }
+    }
+}
+
+fn merge_plugin_config(default_cfg: &Value, global_cfg: Option<&Value>, site_cfg: &Value) -> Value {
+    let base = if default_cfg.is_null() {
+        Value::Object(Map::new())
+    } else {
+        default_cfg.clone()
+    };
+    let with_global = match global_cfg {
+        Some(g) => deep_merge_json(&base, g),
+        None => base,
+    };
+    deep_merge_json(&with_global, site_cfg)
+}
+
+fn load_plugin_from_dir(dir: &Path, builtin_ids: &HashSet<String>) -> Result<LoadedPlugin> {
+    let manifest_path = dir.join("manifest.json");
+    let code_path = dir.join("index.js");
+
+    let manifest_raw = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+    let manifest: PluginManifest = serde_json::from_str(&manifest_raw)
+        .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
+    manifest.validate(VERSION)?;
+
+    let code = fs::read_to_string(&code_path)
+        .with_context(|| format!("failed to read {}", code_path.display()))?;
+
+    let readme = fs::read_to_string(dir.join("README.md"))
+        .or_else(|_| fs::read_to_string(dir.join("readme.md")))
+        .ok();
+
+    let source = if dir.join(".firefly-github-source").exists() {
+        PluginSource::GitHub
+    } else {
+        PluginSource::Local
+    };
+
+    let builtin_override = builtin_ids.contains(&manifest.id);
+
+    Ok(LoadedPlugin {
+        manifest,
+        source,
+        code,
+        readme,
+        dir_path: Some(dir.to_path_buf()),
+        builtin_override,
+    })
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn parse_string_map(val: Option<&Value>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return out;
+    };
+    for (k, v) in obj {
+        let s = match v {
+            Value::String(s) => s.clone(),
+            Value::Null => continue,
+            other => other.to_string(),
+        };
+        out.insert(k.to_ascii_lowercase(), s);
+    }
+    out
+}
+
+fn parse_sse_events(val: Option<&Value>) -> Option<Vec<SynthesizedSseEvent>> {
+    let arr = val?.as_array()?;
+    let mut events = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let event = obj
+            .get("event")
+            .or_else(|| obj.get("eventType"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let data = match obj.get("data") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        events.push(SynthesizedSseEvent { event, data });
+    }
+    Some(events)
+}
+
+fn parse_body_from_obj(obj: &Map<String, Value>) -> Option<(Bytes, bool)> {
+    if let Some(body_json) = obj.get("bodyJson").or_else(|| obj.get("body_json"))
+        && !body_json.is_null()
+        && let Ok(serialized) = serde_json::to_vec(body_json)
+    {
+        return Some((Bytes::from(serialized), true));
+    }
+    if let Some(body_text) = obj
+        .get("bodyText")
+        .or_else(|| obj.get("body_text"))
+        .and_then(Value::as_str)
+    {
+        return Some((Bytes::from(body_text.to_string()), false));
+    }
+    if let Some(body_val) = obj.get("body") {
+        match body_val {
+            Value::Null => {}
+            Value::String(s) => return Some((Bytes::from(s.clone()), false)),
+            other => {
+                if let Ok(serialized) = serde_json::to_vec(other) {
+                    return Some((Bytes::from(serialized), true));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn opt_str(obj: &Map<String, Value>, k1: &str, k2: &str) -> Option<String> {
+    obj.get(k1)
+        .or_else(|| obj.get(k2))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn opt_u64(obj: &Map<String, Value>, k1: &str, k2: &str) -> Option<u64> {
+    obj.get(k1).or_else(|| obj.get(k2)).and_then(Value::as_u64)
+}
+
+fn opt_u32(obj: &Map<String, Value>, k1: &str, k2: &str) -> Option<u32> {
+    opt_u64(obj, k1, k2).and_then(|v| u32::try_from(v).ok())
+}
+
+#[async_trait]
+impl PluginDispatcher for PluginManager {
+    async fn on_request(
+        &self,
+        ctx: &HookContextInfo,
+        input: &RequestHookInput,
+    ) -> HookResult<RequestHookAction> {
+        let chain = self.resolve_active_chain(&ctx.site);
+        let mut executions = Vec::new();
+
+        let mut current_path = input.path.clone();
+        let mut current_query = input.query.clone();
+        let mut current_headers = input.headers.clone();
+        let mut current_body = input.body.clone();
+        let mut current_protocol = ctx.protocol;
+
+        let mut path_changed = false;
+        let mut query_changed = false;
+        let mut headers_changed = false;
+        let mut body_changed = false;
+
+        for (plugin, merged_config) in chain {
+            if !plugin.manifest.has_hook("onRequest")
+                || !plugin
+                    .manifest
+                    .matches_request(current_protocol, &input.method, &current_path)
+            {
+                continue;
+            }
+
+            let body_text = String::from_utf8_lossy(&current_body).into_owned();
+            let body_json = if input.body_is_compressed || current_body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice::<Value>(&current_body).unwrap_or(Value::Null)
+            };
+
+            let js_input = json!({
+                "method": input.method,
+                "path": current_path,
+                "query": current_query,
+                "headers": current_headers,
+                "bodyText": body_text,
+                "bodyJson": body_json,
+                "bodyIsCompressed": input.body_is_compressed,
+            });
+
+            let mut eff_ctx = ctx.clone();
+            eff_ctx.protocol = current_protocol;
+            eff_ctx.path = current_path.clone();
+            eff_ctx.query = current_query.clone();
+            let bridge_state = self.make_bridge_state(&plugin, &eff_ctx);
+
+            let started = Instant::now();
+            match self
+                .pool
+                .invoke_hook(
+                    &plugin,
+                    "onRequest",
+                    js_input,
+                    merged_config,
+                    &eff_ctx,
+                    bridge_state,
+                )
+                .await
+            {
+                Ok(Some(Value::Object(obj))) => {
+                    let action = obj
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pass");
+                    match action {
+                        "respond" => {
+                            let status = obj
+                                .get("status")
+                                .and_then(Value::as_u64)
+                                .and_then(|s| u16::try_from(s).ok())
+                                .unwrap_or(200);
+                            let mut headers = parse_string_map(obj.get("headers"));
+                            let sse_events =
+                                parse_sse_events(obj.get("sseEvents").or_else(|| obj.get("sse_events")));
+                            let body = if let Some((b, is_json)) = parse_body_from_obj(&obj) {
+                                if is_json {
+                                    headers
+                                        .entry("content-type".to_string())
+                                        .or_insert_with(|| "application/json".to_string());
+                                }
+                                Some(b)
+                            } else {
+                                None
+                            };
+
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onRequest".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "respond".to_string(),
+                                error: None,
+                            });
+
+                            return HookResult {
+                                value: RequestHookAction::Respond {
+                                    status,
+                                    headers,
+                                    body,
+                                    sse_events,
+                                },
+                                executions,
+                            };
+                        }
+                        "rewrite" => {
+                            if let Some(p) = obj.get("path").and_then(Value::as_str) {
+                                current_path = p.to_string();
+                                current_protocol = detect_protocol(&current_path);
+                                path_changed = true;
+                            }
+                            if let Some(q_val) = obj.get("query") {
+                                match q_val {
+                                    Value::Null => {
+                                        current_query = None;
+                                        query_changed = true;
+                                    }
+                                    Value::String(q) => {
+                                        current_query = if q.is_empty() {
+                                            None
+                                        } else {
+                                            Some(q.clone())
+                                        };
+                                        query_changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(hdr_val) = obj.get("headers")
+                                && hdr_val.is_object()
+                            {
+                                for (k, v) in parse_string_map(Some(hdr_val)) {
+                                    current_headers.insert(k, v);
+                                }
+                                headers_changed = true;
+                            }
+                            if let Some((b, _)) = parse_body_from_obj(&obj) {
+                                current_body = b;
+                                body_changed = true;
+                            }
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onRequest".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "rewrite".to_string(),
+                                error: None,
+                            });
+                        }
+                        _ => {
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onRequest".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "pass".to_string(),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onRequest".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "pass".to_string(),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        plugin_id = %plugin.manifest.id,
+                        request_id = %ctx.request_id,
+                        hook = "onRequest",
+                        error = %err,
+                        "plugin hook failed; failing safe to pass"
+                    );
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onRequest".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "error".to_string(),
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        let value = if path_changed || query_changed || headers_changed || body_changed {
+            RequestHookAction::Rewrite {
+                path: path_changed.then_some(current_path),
+                query: query_changed.then(|| current_query.unwrap_or_default()),
+                headers: headers_changed.then_some(current_headers),
+                body: body_changed.then_some(current_body),
+            }
+        } else {
+            RequestHookAction::Pass
+        };
+
+        HookResult { value, executions }
+    }
+
+    async fn classify_attempt(
+        &self,
+        ctx: &HookContextInfo,
+        input: &AttemptFailureInput,
+    ) -> HookResult<AttemptDecision> {
+        let chain = self.resolve_active_chain(&ctx.site);
+        let mut executions = Vec::new();
+
+        for (plugin, merged_config) in chain {
+            if !plugin.manifest.has_hook("classifyAttempt")
+                || !plugin
+                    .manifest
+                    .matches_request(ctx.protocol, &ctx.method, &ctx.path)
+            {
+                continue;
+            }
+
+            let body_json = input
+                .body_text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                .unwrap_or(Value::Null);
+
+            let sse_event_json = input.sse_event.as_ref().map(|frame| {
+                json!({
+                    "event": frame.event_type,
+                    "eventType": frame.event_type,
+                    "data": frame.data,
+                    "json": frame.json,
+                })
+            });
+
+            let js_input = json!({
+                "stage": input.stage,
+                "status": input.status,
+                "headers": input.headers,
+                "bodyText": input.body_text,
+                "bodyJson": body_json,
+                "sseEvent": sse_event_json,
+                "connectErrorCode": input.connect_error_code,
+                "isPreConnect": input.is_pre_connect,
+                "consecutiveConnectRetries": input.consecutive_connect_retries,
+                "outputCommitted": input.output_committed,
+                "hasResponseOutput": input.has_response_output,
+            });
+
+            let bridge_state = self.make_bridge_state(&plugin, ctx);
+            let started = Instant::now();
+            match self
+                .pool
+                .invoke_hook(
+                    &plugin,
+                    "classifyAttempt",
+                    js_input,
+                    merged_config,
+                    ctx,
+                    bridge_state,
+                )
+                .await
+            {
+                Ok(Some(Value::Object(obj))) => {
+                    let action = obj
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pass");
+                    match action {
+                        "retry" => {
+                            let decision = AttemptDecision::Retry {
+                                bucket: opt_str(&obj, "bucket", "bucket")
+                                    .unwrap_or_else(|| "default".to_string()),
+                                delay_ms: opt_u64(&obj, "delayMs", "delay_ms").unwrap_or(1_000),
+                                max_bucket_retries: opt_u32(
+                                    &obj,
+                                    "maxBucketRetries",
+                                    "max_bucket_retries",
+                                ),
+                                max_total_retries: opt_u32(
+                                    &obj,
+                                    "maxTotalRetries",
+                                    "max_total_retries",
+                                ),
+                                reason: opt_str(&obj, "reason", "reason")
+                                    .unwrap_or_else(|| "retry".to_string()),
+                                rate_limit_kind: opt_str(
+                                    &obj,
+                                    "rateLimitKind",
+                                    "rate_limit_kind",
+                                ),
+                                message: opt_str(&obj, "message", "message"),
+                                heartbeat_interval_ms: opt_u64(
+                                    &obj,
+                                    "heartbeatIntervalMs",
+                                    "heartbeat_interval_ms",
+                                ),
+                                upstream_idle_timeout_ms: opt_u64(
+                                    &obj,
+                                    "upstreamIdleTimeoutMs",
+                                    "upstream_idle_timeout_ms",
+                                ),
+                            };
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "classifyAttempt".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "retry".to_string(),
+                                error: None,
+                            });
+                            return HookResult {
+                                value: decision,
+                                executions,
+                            };
+                        }
+                        "fail" => {
+                            let decision = AttemptDecision::Fail {
+                                stop_reason: opt_str(&obj, "stopReason", "stop_reason"),
+                                rate_limit_kind: opt_str(
+                                    &obj,
+                                    "rateLimitKind",
+                                    "rate_limit_kind",
+                                ),
+                                error_code: opt_str(&obj, "errorCode", "error_code"),
+                                error_type: opt_str(&obj, "errorType", "error_type"),
+                            };
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "classifyAttempt".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "fail".to_string(),
+                                error: None,
+                            });
+                            return HookResult {
+                                value: decision,
+                                executions,
+                            };
+                        }
+                        _ => {
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "classifyAttempt".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "pass".to_string(),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "classifyAttempt".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "pass".to_string(),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        plugin_id = %plugin.manifest.id,
+                        request_id = %ctx.request_id,
+                        hook = "classifyAttempt",
+                        error = %err,
+                        "plugin hook failed; failing safe to pass"
+                    );
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "classifyAttempt".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "error".to_string(),
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        HookResult {
+            value: AttemptDecision::Pass,
+            executions,
+        }
+    }
+
+    async fn on_response_headers(
+        &self,
+        ctx: &HookContextInfo,
+        status: u16,
+        headers: &HashMap<String, String>,
+    ) -> HookResult<ResponseHeadersAction> {
+        let chain = self.resolve_active_chain(&ctx.site);
+        let mut executions = Vec::new();
+        let mut current_headers = headers.clone();
+        let mut overrides = HashMap::new();
+        let mut modified = false;
+
+        for (plugin, merged_config) in chain {
+            if !plugin.manifest.has_hook("onResponseHeaders")
+                || !plugin
+                    .manifest
+                    .matches_request(ctx.protocol, &ctx.method, &ctx.path)
+            {
+                continue;
+            }
+
+            let js_input = json!({
+                "status": status,
+                "headers": current_headers,
+            });
+            let bridge_state = self.make_bridge_state(&plugin, ctx);
+            let started = Instant::now();
+
+            match self
+                .pool
+                .invoke_hook(
+                    &plugin,
+                    "onResponseHeaders",
+                    js_input,
+                    merged_config,
+                    ctx,
+                    bridge_state,
+                )
+                .await
+            {
+                Ok(Some(Value::Object(obj))) => {
+                    let action = obj
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pass");
+                    match action {
+                        "protocol_error" | "protocolError" => {
+                            let err_status = obj
+                                .get("status")
+                                .and_then(Value::as_u64)
+                                .and_then(|s| u16::try_from(s).ok())
+                                .unwrap_or(502);
+                            let code = opt_str(&obj, "code", "errorCode")
+                                .unwrap_or_else(|| "protocol_error".to_string());
+                            let message = opt_str(&obj, "message", "message")
+                                .unwrap_or_else(|| "Upstream protocol error".to_string());
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onResponseHeaders".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "protocol_error".to_string(),
+                                error: None,
+                            });
+                            return HookResult {
+                                value: ResponseHeadersAction::ProtocolError {
+                                    status: err_status,
+                                    code,
+                                    message,
+                                },
+                                executions,
+                            };
+                        }
+                        "modify_headers" | "modifyHeaders" => {
+                            let patch = parse_string_map(obj.get("headers"));
+                            for (k, v) in patch {
+                                current_headers.insert(k.clone(), v.clone());
+                                overrides.insert(k, v);
+                                modified = true;
+                            }
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onResponseHeaders".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "modify_headers".to_string(),
+                                error: None,
+                            });
+                        }
+                        _ => {
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onResponseHeaders".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "pass".to_string(),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onResponseHeaders".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "pass".to_string(),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        plugin_id = %plugin.manifest.id,
+                        request_id = %ctx.request_id,
+                        hook = "onResponseHeaders",
+                        error = %err,
+                        "plugin hook failed; failing safe to pass"
+                    );
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onResponseHeaders".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "error".to_string(),
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        let value = if modified {
+            ResponseHeadersAction::ModifyHeaders(overrides)
+        } else {
+            ResponseHeadersAction::Pass
+        };
+        HookResult { value, executions }
+    }
+
+    async fn on_sse_event(
+        &self,
+        ctx: &HookContextInfo,
+        frame: &SseFrame,
+        heartbeat_opened: bool,
+    ) -> HookResult<SseEventAction> {
+        let chain = self.resolve_active_chain(&ctx.site);
+        let mut executions = Vec::new();
+
+        for (plugin, merged_config) in chain {
+            if !plugin.manifest.has_hook("onSseEvent")
+                || !plugin
+                    .manifest
+                    .matches_request(ctx.protocol, &ctx.method, &ctx.path)
+            {
+                continue;
+            }
+
+            let js_input = json!({
+                "event": frame.event_type,
+                "eventType": frame.event_type,
+                "data": frame.data,
+                "json": frame.json,
+                "heartbeatOpened": heartbeat_opened,
+            });
+            let bridge_state = self.make_bridge_state(&plugin, ctx);
+            let started = Instant::now();
+
+            match self
+                .pool
+                .invoke_hook(
+                    &plugin,
+                    "onSseEvent",
+                    js_input,
+                    merged_config,
+                    ctx,
+                    bridge_state,
+                )
+                .await
+            {
+                Ok(Some(Value::Object(obj))) => {
+                    let action = obj
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pass");
+                    match action {
+                        "drop" => {
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onSseEvent".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "drop".to_string(),
+                                error: None,
+                            });
+                            return HookResult {
+                                value: SseEventAction::Drop,
+                                executions,
+                            };
+                        }
+                        "replace" => {
+                            let mut chunks: Vec<Bytes> = Vec::new();
+                            if let Some(arr) = obj.get("events").and_then(Value::as_array) {
+                                for item in arr {
+                                    match item {
+                                        Value::String(raw) => chunks.push(Bytes::from(raw.clone())),
+                                        Value::Object(ev_obj) => {
+                                            let event = ev_obj
+                                                .get("event")
+                                                .or_else(|| ev_obj.get("eventType"))
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string);
+                                            let data = match ev_obj.get("data") {
+                                                Some(Value::String(s)) => s.clone(),
+                                                Some(Value::Null) | None => String::new(),
+                                                Some(other) => other.to_string(),
+                                            };
+                                            let wire = SynthesizedSseEvent { event, data }
+                                                .to_wire_bytes();
+                                            if !wire.is_empty() {
+                                                chunks.push(wire);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            } else if let Some(raw) = obj.get("raw").and_then(Value::as_str) {
+                                chunks.push(Bytes::from(raw.to_string()));
+                            } else if obj.contains_key("data") || obj.contains_key("event") {
+                                let event = obj
+                                    .get("event")
+                                    .or_else(|| obj.get("eventType"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                let data = match obj.get("data") {
+                                    Some(Value::String(s)) => s.clone(),
+                                    Some(Value::Null) | None => String::new(),
+                                    Some(other) => other.to_string(),
+                                };
+                                let wire = SynthesizedSseEvent { event, data }.to_wire_bytes();
+                                if !wire.is_empty() {
+                                    chunks.push(wire);
+                                }
+                            }
+
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onSseEvent".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "replace".to_string(),
+                                error: None,
+                            });
+                            return HookResult {
+                                value: SseEventAction::Replace(chunks),
+                                executions,
+                            };
+                        }
+                        _ => {
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onSseEvent".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "pass".to_string(),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onSseEvent".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "pass".to_string(),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        plugin_id = %plugin.manifest.id,
+                        request_id = %ctx.request_id,
+                        hook = "onSseEvent",
+                        error = %err,
+                        "plugin hook failed; failing safe to pass"
+                    );
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onSseEvent".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "error".to_string(),
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        HookResult {
+            value: SseEventAction::Pass,
+            executions,
+        }
+    }
+
+    async fn on_response_body(
+        &self,
+        ctx: &HookContextInfo,
+        status: u16,
+        content_type: &str,
+        body: &Bytes,
+        heartbeat_opened: bool,
+    ) -> HookResult<ResponseBodyAction> {
+        let chain = self.resolve_active_chain(&ctx.site);
+        let mut executions = Vec::new();
+        let mut current_body = body.clone();
+        let mut replaced = false;
+
+        for (plugin, merged_config) in chain {
+            if !plugin.manifest.has_hook("onResponseBody")
+                || !plugin
+                    .manifest
+                    .matches_request(ctx.protocol, &ctx.method, &ctx.path)
+            {
+                continue;
+            }
+
+            let body_text = String::from_utf8_lossy(&current_body).into_owned();
+            let body_json = if current_body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice::<Value>(&current_body).unwrap_or(Value::Null)
+            };
+
+            let js_input = json!({
+                "status": status,
+                "contentType": content_type,
+                "bodyText": body_text,
+                "bodyJson": body_json,
+                "heartbeatOpened": heartbeat_opened,
+            });
+            let bridge_state = self.make_bridge_state(&plugin, ctx);
+            let started = Instant::now();
+
+            match self
+                .pool
+                .invoke_hook(
+                    &plugin,
+                    "onResponseBody",
+                    js_input,
+                    merged_config,
+                    ctx,
+                    bridge_state,
+                )
+                .await
+            {
+                Ok(Some(Value::Object(obj))) => {
+                    let action = obj
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pass");
+                    match action {
+                        "sse_events" | "sseEvents" => {
+                            let events = parse_sse_events(
+                                obj.get("events")
+                                    .or_else(|| obj.get("sseEvents"))
+                                    .or_else(|| obj.get("sse_events")),
+                            )
+                            .unwrap_or_default();
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onResponseBody".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "sse_events".to_string(),
+                                error: None,
+                            });
+                            return HookResult {
+                                value: ResponseBodyAction::SseEvents(events),
+                                executions,
+                            };
+                        }
+                        "replace" => {
+                            if let Some((new_body, _)) = parse_body_from_obj(&obj) {
+                                current_body = new_body;
+                                replaced = true;
+                            }
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onResponseBody".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "replace".to_string(),
+                                error: None,
+                            });
+                        }
+                        _ => {
+                            executions.push(PluginExecutionRecord {
+                                plugin_id: plugin.manifest.id.clone(),
+                                hook: "onResponseBody".to_string(),
+                                duration_ms: elapsed_ms(started),
+                                action: "pass".to_string(),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onResponseBody".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "pass".to_string(),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        plugin_id = %plugin.manifest.id,
+                        request_id = %ctx.request_id,
+                        hook = "onResponseBody",
+                        error = %err,
+                        "plugin hook failed; failing safe to pass"
+                    );
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onResponseBody".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "error".to_string(),
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        let value = if replaced {
+            ResponseBodyAction::Replace(current_body)
+        } else {
+            ResponseBodyAction::Pass
+        };
+        HookResult { value, executions }
+    }
+
+    async fn on_enrich_diagnostics(
+        &self,
+        ctx: &HookContextInfo,
+        input: &DiagnosticsInput,
+    ) -> HookResult<DiagnosticsEnrichment> {
+        let chain = self.resolve_active_chain(&ctx.site);
+        let mut executions = Vec::new();
+        let mut enrichment = DiagnosticsEnrichment::default();
+
+        for (plugin, merged_config) in chain {
+            if !plugin.manifest.has_hook("onEnrichDiagnostics")
+                || !plugin
+                    .manifest
+                    .matches_request(ctx.protocol, &ctx.method, &ctx.path)
+            {
+                continue;
+            }
+
+            let req_body_text = input
+                .request_body
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            let req_body_json = input
+                .request_body
+                .as_ref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .unwrap_or(Value::Null);
+
+            let js_input = json!({
+                "requestHeaders": input.request_headers,
+                "requestBodyText": req_body_text,
+                "requestBodyJson": req_body_json,
+                "status": input.status,
+                "responseStatus": input.response_status,
+                "attempts": input.attempts,
+                "retries": input.retries,
+                "errorCode": input.error_code,
+                "errorType": input.error_type,
+            });
+            let bridge_state = self.make_bridge_state(&plugin, ctx);
+            let started = Instant::now();
+
+            match self
+                .pool
+                .invoke_hook(
+                    &plugin,
+                    "onEnrichDiagnostics",
+                    js_input,
+                    merged_config,
+                    ctx,
+                    bridge_state,
+                )
+                .await
+            {
+                Ok(Some(Value::Object(obj))) => {
+                    if let Some(sid) = opt_str(&obj, "sessionId", "session_id")
+                        && !sid.trim().is_empty()
+                    {
+                        enrichment.session_id = Some(sid);
+                    }
+                    if let Some(title) = opt_str(&obj, "sessionTitle", "session_title")
+                        && !title.trim().is_empty()
+                    {
+                        enrichment.session_title = Some(title);
+                    }
+                    if let Some(extra) = obj.get("extra").and_then(Value::as_object) {
+                        for (k, v) in extra {
+                            enrichment.extra.insert(k.clone(), v.clone());
+                        }
+                    }
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onEnrichDiagnostics".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "enrich".to_string(),
+                        error: None,
+                    });
+                }
+                Ok(_) => {
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onEnrichDiagnostics".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "pass".to_string(),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        plugin_id = %plugin.manifest.id,
+                        request_id = %ctx.request_id,
+                        hook = "onEnrichDiagnostics",
+                        error = %err,
+                        "plugin hook failed; failing safe to pass"
+                    );
+                    executions.push(PluginExecutionRecord {
+                        plugin_id: plugin.manifest.id.clone(),
+                        hook: "onEnrichDiagnostics".to_string(),
+                        duration_ms: elapsed_ms(started),
+                        action: "error".to_string(),
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        HookResult {
+            value: enrichment,
+            executions,
+        }
+    }
+
+    fn site_timeouts(&self, site: &SiteConfig) -> (u64, u64) {
+        let mut heartbeat_ms = DEFAULT_HEARTBEAT_INTERVAL_MS;
+        let mut idle_timeout_ms = DEFAULT_UPSTREAM_IDLE_TIMEOUT_MS;
+
+        let (disabled_plugins, global_plugin_configs) = {
+            let cfg = self
+                .config
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (cfg.disabled_plugins.clone(), cfg.plugin_configs.clone())
+        };
+        let disabled: HashSet<&str> = disabled_plugins.iter().map(String::as_str).collect();
+        let plugins_guard = self
+            .plugins
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        for binding in &site.plugins {
+            if !binding.enabled || disabled.contains(binding.plugin_id.as_str()) {
+                continue;
+            }
+            if binding.plugin_id != "auto-retry" && binding.plugin_id != "codex-compat" {
+                continue;
+            }
+            let default_cfg = plugins_guard
+                .get(&binding.plugin_id)
+                .map(|p| &p.manifest.default_config)
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            let merged = merge_plugin_config(
+                &default_cfg,
+                global_plugin_configs.get(&binding.plugin_id),
+                &binding.config,
+            );
+            if let Some(obj) = merged.as_object() {
+                if let Some(hb) = opt_u64(obj, "heartbeatIntervalMs", "heartbeat_interval_ms")
+                    && hb > 0
+                {
+                    heartbeat_ms = hb;
+                }
+                if let Some(idle) = opt_u64(obj, "upstreamIdleTimeoutMs", "upstream_idle_timeout_ms")
+                    && idle > 0
+                {
+                    idle_timeout_ms = idle;
+                }
+            }
+        }
+
+        (heartbeat_ms, idle_timeout_ms)
+    }
+}
 
 #[cfg(test)]
 mod tests {

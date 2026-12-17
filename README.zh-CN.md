@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/branding/firefly-app.svg" width="88" height="88" alt="Firefly Logo" />
+
 # Firefly（萤火）
 
 **轻量级、可编程的本地多站点 AI 代理与插件基座**

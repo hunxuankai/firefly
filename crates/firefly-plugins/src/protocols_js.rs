@@ -693,6 +693,13 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
         nowMs: function () {
           return host.nowMs();
         },
+        sleep: async function (ms) {
+          var n = Number(ms);
+          if (!isFinite(n) || n <= 0) {
+            return;
+          }
+          await host.sleep(n);
+        },
         sanitizeText: function (text, maxLen) {
           if (typeof text !== "string") {
             return "";

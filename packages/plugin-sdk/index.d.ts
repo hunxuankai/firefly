@@ -375,6 +375,8 @@ export interface PluginUtils {
   uuid(): string;
   /** Returns current UTC Unix timestamp in milliseconds. */
   nowMs(): number;
+  /** Sleeps for `ms` milliseconds (capped at 120000ms), aborting immediately if the request is cancelled. */
+  sleep(ms: number): Promise<void>;
   /** Strips ASCII control characters (`0x00-0x08, 0x0B-0x0C, 0x0E-0x1F, 0x7F`), trims, and optionally truncates to `maxLen`. */
   sanitizeText(text: string, maxLen?: number): string;
 }
@@ -569,7 +571,7 @@ export interface HostContext<TConfig = Record<string, unknown>> {
   readonly log: PluginLogger;
   /** Named counter metrics. */
   readonly metrics: PluginMetrics;
-  /** Pure utility helpers (`uuid`, `nowMs`, `sanitizeText`). */
+  /** Utility helpers (`uuid`, `nowMs`, `sleep`, `sanitizeText`). */
   readonly utils: PluginUtils;
 }
 

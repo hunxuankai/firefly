@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use firefly_core::config::SiteConfig;
+use firefly_core::config::{AuthMode, SiteConfig};
 use firefly_core::db::Database;
 use firefly_core::live::{LivePatch, LiveStateManager};
 use firefly_core::protocol::{Protocol, detect_protocol};
@@ -28,6 +28,7 @@ use uuid::Uuid;
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 30_000;
 const MIN_HTTP_TIMEOUT_MS: u64 = 100;
 const MAX_HTTP_TIMEOUT_MS: u64 = 120_000;
+const MAX_SLEEP_MS: u64 = 120_000;
 const MAX_HTTP_FETCH_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FS_READ_BYTES: u64 = 8 * 1024 * 1024;
 const FS_READ_TIMEOUT_MS: u64 = 250;
@@ -336,9 +337,32 @@ pub fn build_host_object<'js>(
         }),
     )?;
 
-    // 7. Sync utils (uuid, nowMs)
+    // 7. Utils (uuid, nowMs, async sleep)
     host.set("uuid", Func::from(|| Uuid::new_v4().to_string()))?;
     host.set("nowMs", Func::from(|| Utc::now().timestamp_millis() as f64))?;
+
+    let sleep_cancel = state.cancel.clone();
+    let sleep_fn = Function::new(
+        ctx.clone(),
+        Async(move |ms: f64| {
+            let cancel = sleep_cancel.clone();
+            async move {
+                if !ms.is_finite() || ms <= 0.0 || cancel.is_cancelled() {
+                    return;
+                }
+                let clamped_ms = ms.min(MAX_SLEEP_MS as f64).round() as u64;
+                if clamped_ms == 0 {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(clamped_ms)) => {}
+                }
+            }
+        }),
+    )?;
+    host.set("sleep", sleep_fn)?;
 
     Ok(host)
 }
@@ -437,6 +461,7 @@ async fn execute_http_fetch(state: &HookBridgeState, options_json: &str) -> Resu
         .or_insert_with(|| "identity".to_string());
 
     if opts.use_site_auth
+        && state.site.auth_mode == AuthMode::UseSiteKey
         && let Some(key) = state
             .site
             .api_key

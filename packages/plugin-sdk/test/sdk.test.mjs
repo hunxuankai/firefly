@@ -243,6 +243,7 @@ export default definePlugin<SampleConfig>({
       hasProxy: ctx.site.hasProxy,
     });
     ctx.metrics.inc("sample.requests", 1);
+    await ctx.utils.sleep(1);
 
     const prev = ctx.storage.get("hits");
     ctx.storage.set("hits", Number(prev ?? "0") + 1);

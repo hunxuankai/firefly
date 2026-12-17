@@ -2,7 +2,9 @@
 
 pub mod bridge;
 pub mod builtin;
+pub mod github;
 pub mod manifest;
+pub mod package;
 pub mod protocols_js;
 pub mod runtime;
 
@@ -28,7 +30,15 @@ use serde_json::{Map, Value, json};
 
 use crate::bridge::{BridgeDeps, HookBridgeState};
 use crate::builtin::builtin_plugins;
+use crate::github::{
+    GitHubConfig, GitHubSourceSpec, PluginUpdateStatus, build_github_client, check_updates_async,
+    fetch_plugin_from_github, spawn_background_update_check,
+};
 use crate::manifest::{LoadedPlugin, PluginManifest, PluginSource};
+use crate::package::{
+    PluginSourceMetadata, inspect_zip_package, install_extracted_package, list_backups,
+    pack_plugin_to_zip, read_source_metadata, resolve_rollback_backup, rollback_plugin as fs_rollback_plugin,
+};
 use crate::runtime::{DEFAULT_POOL_SIZE, PoolMetrics, QuickJsPool};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,6 +70,16 @@ pub struct PluginManager {
     config: Arc<RwLock<AppConfig>>,
     deps: BridgeDeps,
     plugins_dir: PathBuf,
+    backups_dir: PathBuf,
+    github_config: Arc<RwLock<GitHubConfig>>,
+}
+
+fn default_backups_dir(plugins_dir: &Path) -> PathBuf {
+    plugins_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("plugin-backups")
 }
 
 impl PluginManager {
@@ -81,12 +101,15 @@ impl PluginManager {
         deps: BridgeDeps,
         pool: Arc<QuickJsPool>,
     ) -> Result<Self> {
+        let backups_dir = default_backups_dir(&plugins_dir);
         let manager = Self {
             plugins: Arc::new(RwLock::new(HashMap::new())),
             pool,
             config,
             deps,
             plugins_dir,
+            backups_dir,
+            github_config: Arc::new(RwLock::new(GitHubConfig::default())),
         };
         manager.reload_all()?;
         Ok(manager)
@@ -95,6 +118,51 @@ impl PluginManager {
     /// Returns the filesystem directory scanned for user-installed plugins.
     pub fn plugins_dir(&self) -> &Path {
         &self.plugins_dir
+    }
+
+    /// Returns the filesystem directory where historical plugin backups are stored.
+    pub fn backups_dir(&self) -> &Path {
+        &self.backups_dir
+    }
+
+    /// Overrides the plugin backups directory (defaults to `<data_dir>/plugin-backups`).
+    pub fn with_backups_dir(mut self, backups_dir: PathBuf) -> Self {
+        self.backups_dir = backups_dir;
+        self
+    }
+
+    /// Configures custom GitHub API/raw base URLs, timeouts, token, or proxy (builder style).
+    pub fn with_github_config(self, cfg: GitHubConfig) -> Self {
+        self.set_github_config(cfg);
+        self
+    }
+
+    /// Replaces the active [`GitHubConfig`] (useful for tests and runtime reconfiguration).
+    pub fn set_github_config(&self, cfg: GitHubConfig) {
+        let mut guard = self
+            .github_config
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *guard = cfg;
+    }
+
+    /// Resolves the effective [`GitHubConfig`], falling back to [`AppConfig::github_token`] and
+    /// [`AppConfig::default_proxy_url`] when not explicitly overridden.
+    pub fn github_config(&self) -> GitHubConfig {
+        let mut gh_cfg = self
+            .github_config
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Ok(app_cfg) = self.config.read() {
+            if gh_cfg.token.is_none() {
+                gh_cfg.token = app_cfg.github_token.clone();
+            }
+            if gh_cfg.proxy_url.is_none() {
+                gh_cfg.proxy_url = app_cfg.default_proxy_url.clone();
+            }
+        }
+        gh_cfg
     }
 
     /// Returns a reference to the shared host bridge dependencies.
@@ -155,6 +223,13 @@ impl PluginManager {
                 };
                 let path = entry.path();
                 if !path.is_dir() {
+                    continue;
+                }
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+                {
                     continue;
                 }
                 match load_plugin_from_dir(&path, &builtin_ids) {
@@ -240,6 +315,168 @@ impl PluginManager {
         self.pool.validate_plugin_code(&manifest.id, code).await
     }
 
+    /// Exports a currently loaded plugin into a deterministic `.zip` archive with SHA-256 checksums.
+    pub fn export_plugin_zip(&self, id: &str) -> Result<Vec<u8>> {
+        let plugin = self
+            .get_plugin(id)
+            .ok_or_else(|| anyhow!("plugin '{id}' not found"))?;
+        pack_plugin_to_zip(&plugin)
+    }
+
+    /// Validates, sandbox-tests in QuickJS, atomically installs, and hot-reloads a plugin `.zip`.
+    pub async fn install_from_zip(&self, zip_bytes: &[u8]) -> Result<LoadedPlugin> {
+        let pkg = inspect_zip_package(zip_bytes, VERSION)?;
+        self.validate_plugin_source(&pkg.manifest, &pkg.code).await?;
+
+        let meta = PluginSourceMetadata::local(pkg.manifest.repository.clone());
+        install_extracted_package(&self.plugins_dir, &self.backups_dir, &pkg, Some(&meta))?;
+        self.reload_plugin(&pkg.manifest.id)?;
+
+        self.get_plugin(&pkg.manifest.id).ok_or_else(|| {
+            anyhow!(
+                "plugin '{}' failed to load after ZIP installation",
+                pkg.manifest.id
+            )
+        })
+    }
+
+    /// Fetches a plugin from GitHub over pure HTTPS, validates it in QuickJS, atomically installs
+    /// it (creating a backup if overwriting), and hot-reloads it live.
+    pub async fn install_from_github(&self, spec: &str) -> Result<LoadedPlugin> {
+        let parsed = GitHubSourceSpec::parse(spec)?;
+        let gh_cfg = self.github_config();
+        let client = build_github_client(&gh_cfg, gh_cfg.download_timeout)?;
+        let pkg = fetch_plugin_from_github(&client, &gh_cfg, &parsed, VERSION).await?;
+
+        self.validate_plugin_source(&pkg.manifest, &pkg.code).await?;
+
+        let repo_meta = pkg
+            .manifest
+            .repository
+            .clone()
+            .or_else(|| Some(parsed.to_repository()));
+        let meta = PluginSourceMetadata::github(repo_meta);
+        install_extracted_package(&self.plugins_dir, &self.backups_dir, &pkg, Some(&meta))?;
+        self.reload_plugin(&pkg.manifest.id)?;
+
+        self.get_plugin(&pkg.manifest.id).ok_or_else(|| {
+            anyhow!(
+                "plugin '{}' failed to load after GitHub installation",
+                pkg.manifest.id
+            )
+        })
+    }
+
+    /// Checks all GitHub-backed plugins for updates asynchronously (awaited directly).
+    ///
+    /// Respects SQLite debounce cache unless `force == true`.
+    pub async fn check_updates(&self, force: bool) -> Vec<PluginUpdateStatus> {
+        let plugins = self.list_plugins();
+        let gh_cfg = self.github_config();
+        check_updates_async(
+            plugins,
+            self.deps.db.clone(),
+            self.deps.live.clone(),
+            gh_cfg,
+            force,
+        )
+        .await
+    }
+
+    /// Non-blocking update check for UI entry: immediately returns cached snapshot and spawns
+    /// background checks that stream [`firefly_core::live::LiveEvent::PluginUpdateCheck`].
+    pub fn trigger_background_update_check(&self, force: bool) -> Vec<PluginUpdateStatus> {
+        let plugins = self.list_plugins();
+        let gh_cfg = self.github_config();
+        spawn_background_update_check(
+            plugins,
+            self.deps.db.clone(),
+            self.deps.live.clone(),
+            gh_cfg,
+            force,
+        )
+    }
+
+    /// Updates an installed or built-in plugin from its declared GitHub `manifest.repository`,
+    /// atomically backing up the previous version and hot-reloading the updated plugin live.
+    pub async fn update_plugin_from_github(&self, id: &str) -> Result<LoadedPlugin> {
+        let existing = self
+            .get_plugin(id)
+            .ok_or_else(|| anyhow!("plugin '{id}' is not installed"))?;
+        let repo = existing.manifest.repository.as_ref().ok_or_else(|| {
+            anyhow!("plugin '{id}' does not declare a GitHub repository in manifest.json")
+        })?;
+        let spec = GitHubSourceSpec::from_repository(repo)?;
+
+        let gh_cfg = self.github_config();
+        let client = build_github_client(&gh_cfg, gh_cfg.download_timeout)?;
+        let pkg = fetch_plugin_from_github(&client, &gh_cfg, &spec, VERSION).await?;
+
+        if pkg.manifest.id != id {
+            return Err(anyhow!(
+                "update aborted: upstream package id '{}' does not match target plugin '{}'",
+                pkg.manifest.id,
+                id
+            ));
+        }
+
+        self.validate_plugin_source(&pkg.manifest, &pkg.code).await?;
+
+        let repo_meta = pkg
+            .manifest
+            .repository
+            .clone()
+            .or_else(|| Some(repo.clone()));
+        let meta = PluginSourceMetadata::github(repo_meta);
+        install_extracted_package(&self.plugins_dir, &self.backups_dir, &pkg, Some(&meta))?;
+        self.reload_plugin(id)?;
+
+        self.get_plugin(id)
+            .ok_or_else(|| anyhow!("plugin '{id}' failed to load after GitHub update"))
+    }
+
+    /// Lists available backup versions for `id`, sorted newest SemVer first.
+    pub fn list_plugin_backups(&self, id: &str) -> Result<Vec<String>> {
+        list_backups(&self.backups_dir, id)
+    }
+
+    /// Atomically restores a backup version (or latest backup when `version` is `None`) for `id`
+    /// and hot-reloads the restored plugin live.
+    pub async fn rollback_plugin(
+        &self,
+        id: &str,
+        version: Option<&str>,
+    ) -> Result<LoadedPlugin> {
+        let (resolved_ver, backup_dir) =
+            resolve_rollback_backup(&self.backups_dir, id, version)?;
+
+        // Validate backup integrity and QuickJS loadability before modifying live plugins_dir.
+        let manifest_raw = fs::read_to_string(backup_dir.join("manifest.json"))
+            .with_context(|| format!("failed to read backup manifest for '{id}@{resolved_ver}'"))?;
+        let manifest: PluginManifest = serde_json::from_str(&manifest_raw)
+            .with_context(|| format!("failed to parse backup manifest for '{id}@{resolved_ver}'"))?;
+        if manifest.id != id {
+            return Err(anyhow!(
+                "backup '{resolved_ver}' has mismatched plugin id '{}'",
+                manifest.id
+            ));
+        }
+        let code = fs::read_to_string(backup_dir.join("index.js"))
+            .with_context(|| format!("failed to read backup index.js for '{id}@{resolved_ver}'"))?;
+        self.validate_plugin_source(&manifest, &code).await?;
+
+        let _restored = fs_rollback_plugin(
+            &self.plugins_dir,
+            &self.backups_dir,
+            id,
+            Some(&resolved_ver),
+        )?;
+        self.reload_plugin(id)?;
+
+        self.get_plugin(id)
+            .ok_or_else(|| anyhow!("plugin '{id}' failed to load after rollback to '{resolved_ver}'"))
+    }
+
     /// Resolves enabled plugins and merged configs for `site` in exact configured binding order.
     fn resolve_active_chain(&self, site: &SiteConfig) -> Vec<(LoadedPlugin, Value)> {
         let (disabled_plugins, global_plugin_configs) = {
@@ -322,7 +559,13 @@ fn load_plugin_from_dir(dir: &Path, builtin_ids: &HashSet<String>) -> Result<Loa
         .or_else(|_| fs::read_to_string(dir.join("readme.md")))
         .ok();
 
-    let source = if dir.join(".firefly-github-source").exists() {
+    let source = if let Some(meta) = read_source_metadata(dir) {
+        if meta.source.eq_ignore_ascii_case("github") {
+            PluginSource::GitHub
+        } else {
+            PluginSource::Local
+        }
+    } else if dir.join(".firefly-github-source").exists() {
         PluginSource::GitHub
     } else {
         PluginSource::Local

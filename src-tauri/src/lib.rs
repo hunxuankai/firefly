@@ -433,6 +433,7 @@ pub fn run() {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
+        .with_ansi(false)
         .try_init();
 
     let app = tauri::Builder::default()

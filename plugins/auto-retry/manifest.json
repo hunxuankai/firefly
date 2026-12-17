@@ -1,0 +1,129 @@
+{
+  "$schema": "../../packages/plugin-sdk/manifest.schema.json",
+  "manifestVersion": 1,
+  "id": "auto-retry",
+  "version": "1.0.0",
+  "minHostVersion": "0.1.0",
+  "name": "Auto Retry",
+  "displayName": "智能自动重试",
+  "description": "针对不同中转站的 HTTP 429 限流、高并发拥堵、5xx 波动及 SSE 流内嵌错误自动原样重试，实时展示重试次数、等待倒计时与限流原因，配合 SSE 心跳保活防止 Agent 客户端超时断流。",
+  "author": "Firefly",
+  "tags": ["retry", "rate-limit", "429", "reliability"],
+  "protocols": ["*"],
+  "hooks": ["classifyAttempt"],
+  "permissions": [],
+  "repository": {
+    "type": "github",
+    "repo": "hunxuankai/firefly",
+    "subdir": "plugins/auto-retry"
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "retryStatuses": {
+        "type": "array",
+        "title": "触发重试的 HTTP 状态码",
+        "description": "当上游返回列表中的 HTTP 状态码（如 429 限流、502/503/504 网关异常、529 服务过载）时自动触发原样重试。",
+        "items": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "default": [429, 502, 503, 504, 529]
+      },
+      "customErrorPatterns": {
+        "type": "array",
+        "title": "自定义错误正则规则",
+        "description": "可选的正则表达式列表（忽略大小写），用于匹配中转站自定义的错误响应正文或 SSE 内嵌错误数据。",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        },
+        "default": []
+      },
+      "backoffMode": {
+        "type": "string",
+        "title": "退避模式",
+        "description": "重试等待时间计算策略：fixed 为固定间隔等待，exponential 为指数退避等待。",
+        "enum": ["fixed", "exponential"],
+        "default": "fixed"
+      },
+      "baseDelayMs": {
+        "type": "integer",
+        "title": "基础重试等待（毫秒）",
+        "description": "首次重试或固定退避模式下的等待时间（毫秒），设为 0 表示立即重试。",
+        "minimum": 0,
+        "default": 3000
+      },
+      "backoffMultiplier": {
+        "type": "number",
+        "title": "指数退避倍数",
+        "description": "仅在 exponential 模式下生效，每次重试等待时间按 baseDelayMs × (backoffMultiplier ^ 已重试次数) 递增。",
+        "minimum": 1,
+        "default": 2
+      },
+      "maxDelayMs": {
+        "type": "integer",
+        "title": "最大等待上限（毫秒）",
+        "description": "指数退避计算出的单次等待时间上限（毫秒），防止等待间隔无限增长。",
+        "minimum": 0,
+        "default": 30000
+      },
+      "jitter": {
+        "type": "boolean",
+        "title": "启用随机抖动（±20%）",
+        "description": "在计算出的重试等待时间基础上叠加 ±20% 随机抖动，避免多并发请求同时冲击上游。",
+        "default": false
+      },
+      "respectRetryAfter": {
+        "type": "boolean",
+        "title": "优先遵循 Retry-After 响应头",
+        "description": "当上游返回有效的正数 Retry-After 响应头（秒数或 HTTP 日期）时，优先按该时长等待后再重试。",
+        "default": true
+      },
+      "maxRetries": {
+        "type": ["integer", "null"],
+        "title": "最大重试次数",
+        "description": "单次请求允许的最大总重试次数；留空（null）表示无限重试直至成功或客户端取消，设为 0 表示完全禁用重试。",
+        "minimum": 0,
+        "default": null
+      },
+      "maxConnectionRetries": {
+        "type": "integer",
+        "title": "预连接异常最大重试次数",
+        "description": "建立上游连接前的瞬时网络错误（如 ECONNRESET、ECONNREFUSED、ETIMEDOUT 等）允许的最大重试次数。",
+        "minimum": 0,
+        "default": 2
+      },
+      "heartbeatIntervalMs": {
+        "type": "integer",
+        "title": "SSE 心跳保活间隔（毫秒）",
+        "description": "等待重试或等待上游首包期间向流式客户端发送协议心跳帧的间隔（毫秒），防止 Agent 客户端超时断流。",
+        "minimum": 0,
+        "default": 15000
+      },
+      "upstreamIdleTimeoutMs": {
+        "type": "integer",
+        "title": "上游空闲超时（毫秒）",
+        "description": "单次上游尝试期间允许无进展数据的最大等待时间（毫秒）。",
+        "minimum": 0,
+        "default": 300000
+      }
+    }
+  },
+  "defaultConfig": {
+    "retryStatuses": [429, 502, 503, 504, 529],
+    "customErrorPatterns": [],
+    "backoffMode": "fixed",
+    "baseDelayMs": 3000,
+    "backoffMultiplier": 2,
+    "maxDelayMs": 30000,
+    "jitter": false,
+    "respectRetryAfter": true,
+    "maxRetries": null,
+    "maxConnectionRetries": 2,
+    "heartbeatIntervalMs": 15000,
+    "upstreamIdleTimeoutMs": 300000
+  }
+}

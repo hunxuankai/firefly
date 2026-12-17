@@ -2,6 +2,7 @@
 /src-tauri/target
 node_modules/
 dist/
+!plugins/*/dist/
 *.log
 .local/
 .env

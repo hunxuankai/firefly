@@ -615,10 +615,12 @@ name = "firefly-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "dirs",
  "firefly-core",
  "firefly-plugins",
+ "futures",
  "reqwest",
  "serde",
  "serde_json",
@@ -626,6 +628,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "zip",
 ]
 
 [[package]]

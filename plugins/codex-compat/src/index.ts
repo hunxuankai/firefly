@@ -217,16 +217,11 @@ function recordScratchDiagnostics(
 
 function extractErrorDiagnosticsFromEnvelope(
   error: Record<string, unknown> | null,
-  headers?: Record<string, unknown> | null,
 ): RequestDiagnosticsScratch {
-  const fromHeaders =
-    safeRequestId(getHeaderCaseInsensitive(headers, "x-request-id")) ??
-    safeRequestId(getHeaderCaseInsensitive(headers, "request-id"));
   const msg = error && typeof error.message === "string" ? error.message : "";
-  const fromMessage = msg
+  const upstreamRequestId = msg
     ? safeRequestId(REQUEST_ID_IN_MESSAGE_RE.exec(msg)?.[1])
     : undefined;
-  const upstreamRequestId = fromHeaders ?? fromMessage;
   const errorParam = error ? safeErrorParam(error.param) : undefined;
   return {
     ...(upstreamRequestId ? { upstreamRequestId } : {}),
@@ -361,6 +356,70 @@ function inspectBufferedSseForEncryptedFailure(bodyText: string): ParsedBuffered
   }
 
   return { error: foundError, payload: foundPayload, hasOutput };
+}
+
+interface ExtractedBufferedSseError {
+  error: unknown;
+  response: Record<string, unknown> | null;
+}
+
+function extractBufferedSseError(bodyText: string): ExtractedBufferedSseError | null {
+  const frames = bodyText.split(/\r?\n\r?\n/);
+  let fallback: ExtractedBufferedSseError | null = null;
+
+  for (const rawFrame of frames) {
+    if (!rawFrame.trim()) continue;
+    let eventType = "";
+    const dataLines: string[] = [];
+    for (const line of rawFrame.split(/\r\n|\r|\n/)) {
+      if (line.startsWith("event:")) {
+        eventType = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).replace(/^ /, ""));
+      }
+    }
+    const data = dataLines.join("\n").trim();
+    if (!data || data === "[DONE]") continue;
+
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      parsed = null;
+    }
+
+    if (isRecord(parsed)) {
+      const responseObj = isRecord(parsed.response) ? parsed.response : null;
+      const effectiveType =
+        eventType || (typeof parsed.type === "string" ? parsed.type : "");
+      const hasExplicitError =
+        (parsed.error !== undefined && parsed.error !== null) ||
+        (responseObj !== null &&
+          responseObj.error !== undefined &&
+          responseObj.error !== null) ||
+        FAILURE_EVENTS.has(effectiveType);
+
+      if (hasExplicitError) {
+        const rawErr =
+          (parsed.error !== undefined && parsed.error !== null
+            ? parsed.error
+            : null) ??
+          (responseObj && responseObj.error !== undefined && responseObj.error !== null
+            ? responseObj.error
+            : null) ??
+          parsed;
+        return { error: rawErr, response: responseObj };
+      }
+
+      fallback = { error: parsed, response: responseObj };
+    } else if (FAILURE_EVENTS.has(eventType)) {
+      return { error: data, response: null };
+    } else if (!fallback) {
+      fallback = { error: data, response: null };
+    }
+  }
+
+  return fallback;
 }
 
 function stripTopLevelErrorType(err: unknown): unknown {
@@ -543,10 +602,10 @@ export default definePlugin<CodexCompatConfig>({
       return { action: "pass" };
     }
 
-    // Record safe diagnostic metadata (upstreamRequestId / errorParam) for onEnrichDiagnostics.
+    // Record safe error-envelope diagnostic metadata (errorParam / message request ID) for onEnrichDiagnostics.
     recordScratchDiagnostics(
       ctx.request.requestId,
-      extractErrorDiagnosticsFromEnvelope(matchedError, attempt.headers),
+      extractErrorDiagnosticsFromEnvelope(matchedError),
     );
 
     const cfg = normalizeConfig(ctx.config);
@@ -664,13 +723,6 @@ export default definePlugin<CodexCompatConfig>({
     res: ResponseHeadersInput,
     ctx: HostContext<CodexCompatConfig>,
   ): ResponseHeadersResult {
-    const upstreamRequestId =
-      safeRequestId(getHeaderCaseInsensitive(res.headers, "x-request-id")) ??
-      safeRequestId(getHeaderCaseInsensitive(res.headers, "request-id"));
-    if (upstreamRequestId) {
-      recordScratchDiagnostics(ctx.request.requestId, { upstreamRequestId });
-    }
-
     const cfg = normalizeConfig(ctx.config);
     if (
       cfg.rejectHtmlOn200 &&
@@ -700,6 +752,10 @@ export default definePlugin<CodexCompatConfig>({
     event: SseEventInput,
     ctx: HostContext<CodexCompatConfig>,
   ): SseEventResult {
+    if (!isResponsesRoute(ctx.request.path)) {
+      return { action: "pass" };
+    }
+
     const cfg = normalizeConfig(ctx.config);
     const payload = isRecord(event.json) ? event.json : null;
     const responseObj = payload && isRecord(payload.response) ? payload.response : null;
@@ -780,8 +836,8 @@ export default definePlugin<CodexCompatConfig>({
   ): ResponseBodyResult {
     const cfg = normalizeConfig(ctx.config);
 
-    let parsed: unknown = res.bodyJson;
-    if ((parsed === null || parsed === undefined) && res.bodyText) {
+    let parsed: unknown = res.bodyJson ?? null;
+    if (parsed === null && res.bodyText) {
       try {
         parsed = JSON.parse(res.bodyText);
       } catch {
@@ -802,7 +858,7 @@ export default definePlugin<CodexCompatConfig>({
       }
     }
 
-    if (res.heartbeatOpened) {
+    if (res.heartbeatOpened && isResponsesRoute(ctx.request.path)) {
       if (isRecord(parsed)) {
         const alreadyEnvelope = buildTerminalEventFromEnvelope(
           parsed,
@@ -847,6 +903,32 @@ export default definePlugin<CodexCompatConfig>({
           };
         }
       } else if (res.status >= 400) {
+        const mediaType = extractMediaType(res.contentType);
+        if (
+          parsed === null &&
+          res.bodyText &&
+          (mediaType === "text/event-stream" ||
+            /(?:^|\r?\n)data:/.test(res.bodyText))
+        ) {
+          const sseError = extractBufferedSseError(res.bodyText);
+          if (sseError) {
+            if (isRecord(sseError.error)) {
+              recordScratchDiagnostics(
+                ctx.request.requestId,
+                extractErrorDiagnosticsFromEnvelope(sseError.error),
+              );
+            }
+            const failedEvt = ctx.protocols.openai.responses.failedSseEvent(
+              stripTopLevelErrorType(sseError.error),
+              sseError.response,
+            );
+            return {
+              action: "sse_events",
+              events: [failedEvt],
+            };
+          }
+        }
+
         const failedEvt = ctx.protocols.openai.responses.failedSseEvent(
           res.bodyText.trim().length > 0
             ? res.bodyText
@@ -943,23 +1025,19 @@ export default definePlugin<CodexCompatConfig>({
       };
     }
 
-    // 4. Safe upstreamRequestId & errorParam (from diag.responseHeaders if provided, else per-request scratch)
-    const diagRecord = diag as unknown as Record<string, unknown>;
-    const diagRespHeaders = isRecord(diagRecord.responseHeaders)
-      ? diagRecord.responseHeaders
-      : null;
+    // 4. Safe upstreamRequestId (directly from diag.responseHeaders) & optional errorParam fallback
     const scratch = requestDiagnosticsScratch.get(ctx.request.requestId);
     requestDiagnosticsScratch.delete(ctx.request.requestId);
 
     const upstreamRequestId =
-      safeRequestId(getHeaderCaseInsensitive(diagRespHeaders, "x-request-id")) ??
-      safeRequestId(getHeaderCaseInsensitive(diagRespHeaders, "request-id")) ??
+      safeRequestId(getHeaderCaseInsensitive(diag.responseHeaders, "x-request-id")) ??
+      safeRequestId(getHeaderCaseInsensitive(diag.responseHeaders, "request-id")) ??
       scratch?.upstreamRequestId;
     if (upstreamRequestId) {
       extra.upstreamRequestId = upstreamRequestId;
     }
 
-    const errorParam = safeErrorParam(diagRecord.errorParam) ?? scratch?.errorParam;
+    const errorParam = scratch?.errorParam;
     if (errorParam) {
       extra.errorParam = errorParam;
     }

@@ -151,11 +151,9 @@ var __fireflyPlugin = (() => {
     }
     requestDiagnosticsScratch.set(requestId, existing);
   }
-  function extractErrorDiagnosticsFromEnvelope(error, headers) {
-    const fromHeaders = safeRequestId(getHeaderCaseInsensitive(headers, "x-request-id")) ?? safeRequestId(getHeaderCaseInsensitive(headers, "request-id"));
+  function extractErrorDiagnosticsFromEnvelope(error) {
     const msg = error && typeof error.message === "string" ? error.message : "";
-    const fromMessage = msg ? safeRequestId(REQUEST_ID_IN_MESSAGE_RE.exec(msg)?.[1]) : void 0;
-    const upstreamRequestId = fromHeaders ?? fromMessage;
+    const upstreamRequestId = msg ? safeRequestId(REQUEST_ID_IN_MESSAGE_RE.exec(msg)?.[1]) : void 0;
     const errorParam = error ? safeErrorParam(error.param) : void 0;
     return {
       ...upstreamRequestId ? { upstreamRequestId } : {},
@@ -235,6 +233,45 @@ var __fireflyPlugin = (() => {
       }
     }
     return { error: foundError, payload: foundPayload, hasOutput };
+  }
+  function extractBufferedSseError(bodyText) {
+    const frames = bodyText.split(/\r?\n\r?\n/);
+    let fallback = null;
+    for (const rawFrame of frames) {
+      if (!rawFrame.trim()) continue;
+      let eventType = "";
+      const dataLines = [];
+      for (const line of rawFrame.split(/\r\n|\r|\n/)) {
+        if (line.startsWith("event:")) {
+          eventType = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).replace(/^ /, ""));
+        }
+      }
+      const data = dataLines.join("\n").trim();
+      if (!data || data === "[DONE]") continue;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(data);
+      } catch {
+        parsed = null;
+      }
+      if (isRecord(parsed)) {
+        const responseObj = isRecord(parsed.response) ? parsed.response : null;
+        const effectiveType = eventType || (typeof parsed.type === "string" ? parsed.type : "");
+        const hasExplicitError = parsed.error !== void 0 && parsed.error !== null || responseObj !== null && responseObj.error !== void 0 && responseObj.error !== null || FAILURE_EVENTS.has(effectiveType);
+        if (hasExplicitError) {
+          const rawErr = (parsed.error !== void 0 && parsed.error !== null ? parsed.error : null) ?? (responseObj && responseObj.error !== void 0 && responseObj.error !== null ? responseObj.error : null) ?? parsed;
+          return { error: rawErr, response: responseObj };
+        }
+        fallback = { error: parsed, response: responseObj };
+      } else if (FAILURE_EVENTS.has(eventType)) {
+        return { error: data, response: null };
+      } else if (!fallback) {
+        fallback = { error: data, response: null };
+      }
+    }
+    return fallback;
   }
   function stripTopLevelErrorType(err) {
     if (!isRecord(err)) return err;
@@ -367,7 +404,7 @@ var __fireflyPlugin = (() => {
       }
       recordScratchDiagnostics(
         ctx.request.requestId,
-        extractErrorDiagnosticsFromEnvelope(matchedError, attempt.headers)
+        extractErrorDiagnosticsFromEnvelope(matchedError)
       );
       const cfg = normalizeConfig(ctx.config);
       if (ctx.request.method.toUpperCase() !== "POST" || !isResponsesCreateRoute(ctx.request.path)) {
@@ -449,10 +486,6 @@ var __fireflyPlugin = (() => {
       return decision;
     },
     onResponseHeaders(res, ctx) {
-      const upstreamRequestId = safeRequestId(getHeaderCaseInsensitive(res.headers, "x-request-id")) ?? safeRequestId(getHeaderCaseInsensitive(res.headers, "request-id"));
-      if (upstreamRequestId) {
-        recordScratchDiagnostics(ctx.request.requestId, { upstreamRequestId });
-      }
       const cfg = normalizeConfig(ctx.config);
       if (cfg.rejectHtmlOn200 && res.status >= 200 && res.status < 300 && res.status !== 204 && ctx.request.method.toUpperCase() !== "HEAD" && isResponsesRoute(ctx.request.path)) {
         const mediaType = extractMediaType(
@@ -470,6 +503,9 @@ var __fireflyPlugin = (() => {
       return { action: "pass" };
     },
     onSseEvent(event, ctx) {
+      if (!isResponsesRoute(ctx.request.path)) {
+        return { action: "pass" };
+      }
       const cfg = normalizeConfig(ctx.config);
       const payload = isRecord(event.json) ? event.json : null;
       const responseObj = payload && isRecord(payload.response) ? payload.response : null;
@@ -518,8 +554,8 @@ var __fireflyPlugin = (() => {
     },
     onResponseBody(res, ctx) {
       const cfg = normalizeConfig(ctx.config);
-      let parsed = res.bodyJson;
-      if ((parsed === null || parsed === void 0) && res.bodyText) {
+      let parsed = res.bodyJson ?? null;
+      if (parsed === null && res.bodyText) {
         try {
           parsed = JSON.parse(res.bodyText);
         } catch {
@@ -536,7 +572,7 @@ var __fireflyPlugin = (() => {
           );
         }
       }
-      if (res.heartbeatOpened) {
+      if (res.heartbeatOpened && isResponsesRoute(ctx.request.path)) {
         if (isRecord(parsed)) {
           const alreadyEnvelope = buildTerminalEventFromEnvelope(
             parsed,
@@ -568,6 +604,26 @@ var __fireflyPlugin = (() => {
             };
           }
         } else if (res.status >= 400) {
+          const mediaType = extractMediaType(res.contentType);
+          if (parsed === null && res.bodyText && (mediaType === "text/event-stream" || /(?:^|\r?\n)data:/.test(res.bodyText))) {
+            const sseError = extractBufferedSseError(res.bodyText);
+            if (sseError) {
+              if (isRecord(sseError.error)) {
+                recordScratchDiagnostics(
+                  ctx.request.requestId,
+                  extractErrorDiagnosticsFromEnvelope(sseError.error)
+                );
+              }
+              const failedEvt2 = ctx.protocols.openai.responses.failedSseEvent(
+                stripTopLevelErrorType(sseError.error),
+                sseError.response
+              );
+              return {
+                action: "sse_events",
+                events: [failedEvt2]
+              };
+            }
+          }
           const failedEvt = ctx.protocols.openai.responses.failedSseEvent(
             res.bodyText.trim().length > 0 ? res.bodyText : `The upstream returned HTTP ${res.status}.`,
             null
@@ -640,15 +696,13 @@ var __fireflyPlugin = (() => {
           hasPreviousResponseId: typeof diag.requestBodyJson.previous_response_id === "string" && diag.requestBodyJson.previous_response_id.length > 0
         };
       }
-      const diagRecord = diag;
-      const diagRespHeaders = isRecord(diagRecord.responseHeaders) ? diagRecord.responseHeaders : null;
       const scratch = requestDiagnosticsScratch.get(ctx.request.requestId);
       requestDiagnosticsScratch.delete(ctx.request.requestId);
-      const upstreamRequestId = safeRequestId(getHeaderCaseInsensitive(diagRespHeaders, "x-request-id")) ?? safeRequestId(getHeaderCaseInsensitive(diagRespHeaders, "request-id")) ?? scratch?.upstreamRequestId;
+      const upstreamRequestId = safeRequestId(getHeaderCaseInsensitive(diag.responseHeaders, "x-request-id")) ?? safeRequestId(getHeaderCaseInsensitive(diag.responseHeaders, "request-id")) ?? scratch?.upstreamRequestId;
       if (upstreamRequestId) {
         extra.upstreamRequestId = upstreamRequestId;
       }
-      const errorParam = safeErrorParam(diagRecord.errorParam) ?? scratch?.errorParam;
+      const errorParam = scratch?.errorParam;
       if (errorParam) {
         extra.errorParam = errorParam;
       }

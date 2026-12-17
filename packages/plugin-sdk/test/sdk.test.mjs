@@ -382,6 +382,7 @@ export default definePlugin<SampleConfig>({
       extra: {
         timestampMs: ctx.utils.nowMs(),
         attempts: diag.attempts,
+        upstreamRequestId: diag.responseHeaders?.["x-request-id"] ?? null,
       },
     };
   },

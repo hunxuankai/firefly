@@ -1301,6 +1301,7 @@ impl PluginDispatcher for PluginManager {
                 "requestHeaders": input.request_headers,
                 "requestBodyText": req_body_text,
                 "requestBodyJson": req_body_json,
+                "responseHeaders": input.response_headers,
                 "status": input.status,
                 "responseStatus": input.response_status,
                 "attempts": input.attempts,

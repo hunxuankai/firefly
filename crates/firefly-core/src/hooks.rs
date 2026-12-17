@@ -154,6 +154,7 @@ pub enum ResponseBodyAction {
 pub struct DiagnosticsInput {
     pub request_headers: HashMap<String, String>,
     pub request_body: Option<Bytes>,
+    pub response_headers: HashMap<String, String>,
     pub status: Option<u16>,
     pub response_status: Option<String>,
     pub attempts: u32,

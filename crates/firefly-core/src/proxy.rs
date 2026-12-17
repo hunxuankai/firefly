@@ -561,6 +561,7 @@ struct ProxyJob {
 struct FinalizeMeta {
     status: Option<u16>,
     response_status: Option<String>,
+    response_headers: HashMap<String, String>,
     attempts: u32,
     retries: u32,
     rate_limit_kind: Option<String>,
@@ -662,6 +663,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
             let meta = FinalizeMeta {
                 status: Some(status),
                 response_status: Some("plugin_respond".to_string()),
+                response_headers: HashMap::new(),
                 attempts: 0,
                 retries: 0,
                 rate_limit_kind: None,
@@ -698,6 +700,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
             let meta = FinalizeMeta {
                 status: Some(StatusCode::BAD_GATEWAY.as_u16()),
                 response_status: Some("client_init_error".into()),
+                response_headers: HashMap::new(),
                 attempts: 0,
                 retries: 0,
                 rate_limit_kind: None,
@@ -763,6 +766,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
     let mut final_rate_limit_kind: Option<String> = None;
     let mut final_error_code: Option<String> = None;
     let mut final_error_type: Option<String> = None;
+    let mut last_response_headers: HashMap<String, String> = HashMap::new();
     let mut pending_response: Option<Response> = None;
 
     // Move streaming body out if non-buffered (can only be used once).
@@ -1227,6 +1231,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
 
         let mut cleaned_resp_headers = clean_response_headers(&raw_resp_headers, was_decompressed);
         let mut resp_headers_map = header_map_to_lowercase_map(&cleaned_resp_headers);
+        last_response_headers = resp_headers_map.clone();
 
         // Execute `on_response_headers` hook.
         let hdr_ctx = make_hook_ctx(
@@ -1258,6 +1263,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
                     }
                     resp_headers_map.insert(lower, v);
                 }
+                last_response_headers = resp_headers_map.clone();
             }
             ResponseHeadersAction::ProtocolError {
                 status: err_status,
@@ -2338,6 +2344,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
     let meta = FinalizeMeta {
         status: final_status,
         response_status: final_response_status,
+        response_headers: last_response_headers,
         attempts: attempt,
         retries: total_retries,
         rate_limit_kind: final_rate_limit_kind,
@@ -3910,6 +3917,7 @@ async fn finalize_and_persist(
             RequestBodySource::Buffered(b) if !b.is_empty() => Some(b.clone()),
             _ => None,
         },
+        response_headers: sanitize_headers_for_log(&meta.response_headers),
         status: meta.status,
         response_status: meta.response_status.clone(),
         attempts: meta.attempts,
@@ -4190,8 +4198,10 @@ fn clean_response_headers(headers: &HeaderMap, was_decompressed: bool) -> Header
 fn sanitize_headers_for_log(headers: &HashMap<String, String>) -> HashMap<String, String> {
     headers
         .iter()
-        .filter(|(k, _)| !SENSITIVE_LOG_HEADERS.contains(&k.to_ascii_lowercase().as_str()))
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .filter_map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            (!SENSITIVE_LOG_HEADERS.contains(&lower.as_str())).then(|| (lower, v.clone()))
+        })
         .collect()
 }
 

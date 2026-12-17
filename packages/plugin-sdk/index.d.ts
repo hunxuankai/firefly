@@ -914,6 +914,8 @@ export interface DiagnosticsInput {
   requestBodyText: string | null;
   /** Parsed JSON request body if valid JSON, otherwise `null`. */
   requestBodyJson: unknown;
+  /** Lowercased sanitized headers from the last received upstream response, if any. */
+  responseHeaders?: Record<string, string>;
   /** Final HTTP status code returned to the client, or `null`. */
   status: number | null;
   /** Protocol-level response status (e.g. `"completed"`, `"failed"`), or `null`. */

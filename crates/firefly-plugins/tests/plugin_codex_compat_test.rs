@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -15,6 +16,7 @@ use firefly_core::proxy::{ProxyState, SiteClientPool, router as proxy_router};
 use firefly_plugins::PluginManager;
 use firefly_plugins::bridge::BridgeDeps;
 use firefly_plugins::manifest::PluginSource;
+use firefly_plugins::runtime::QuickJsPool;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -43,6 +45,23 @@ async fn start_proxy_with_codex_and_auto_retry(
     codex_compat_config: Value,
     auto_retry_config: Value,
     fs_whitelist_roots: Option<Vec<PathBuf>>,
+) -> ProxyHarness {
+    start_proxy_with_pool_size(
+        upstream_base_url,
+        codex_compat_config,
+        auto_retry_config,
+        fs_whitelist_roots,
+        None,
+    )
+    .await
+}
+
+async fn start_proxy_with_pool_size(
+    upstream_base_url: String,
+    codex_compat_config: Value,
+    auto_retry_config: Value,
+    fs_whitelist_roots: Option<Vec<PathBuf>>,
+    pool_size: Option<usize>,
 ) -> ProxyHarness {
     let tmp = TempDir::new().expect("create temp dir");
     let db = Database::open(&tmp.path().join("firefly.db")).expect("open sqlite db");
@@ -87,9 +106,17 @@ async fn start_proxy_with_codex_and_auto_retry(
     let plugins_dir = tmp.path().join("plugins");
     std::fs::create_dir_all(&plugins_dir).expect("create empty plugins dir");
 
-    let manager = PluginManager::new(plugins_dir, config.clone(), deps)
-        .await
-        .expect("init PluginManager with embedded built-ins");
+    let manager = match pool_size {
+        Some(size) => {
+            let pool = Arc::new(QuickJsPool::new(size).await.expect("create QuickJsPool"));
+            PluginManager::with_pool(plugins_dir, config.clone(), deps, pool)
+                .await
+                .expect("init PluginManager with custom pool size")
+        }
+        None => PluginManager::new(plugins_dir, config.clone(), deps)
+            .await
+            .expect("init PluginManager with embedded built-ins"),
+    };
 
     let proxy_state = ProxyState {
         config,
@@ -650,4 +677,408 @@ async fn enriches_diagnostics_with_session_title_sanitization_and_encrypted_coun
             "SQLite request log must NEVER contain prompt or ciphertext ({secret})"
         );
     }
+}
+
+#[tokio::test]
+async fn chat_completions_sse_error_not_rewritten_and_buffered_sse_error_after_heartbeat_preserves_fields()
+{
+    let chat_hb_hits = Arc::new(AtomicUsize::new(0));
+    let chat_hb_counter = chat_hb_hits.clone();
+    let resp_hb_hits = Arc::new(AtomicUsize::new(0));
+    let resp_hb_counter = resp_hb_hits.clone();
+
+    let upstream = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let counter = chat_hb_counter.clone();
+                async move {
+                    let mode = headers
+                        .get("x-test-mode")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("sse_error");
+                    if mode == "sse_error" {
+                        let sse_body = concat!(
+                            "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                            "event: error\n",
+                            "data: {\"error\":{\"code\":\"server_error\",\"message\":\"Chat completions stream error\"}}\n\n"
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from(sse_body))
+                            .unwrap();
+                    }
+
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("content-type", "application/json")],
+                            r#"{"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded"}}"#,
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        r#"{"id":"chatcmpl_hb","object":"chat.completion","status":"completed","choices":[]}"#,
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(move || {
+                let counter = resp_hb_counter.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("content-type", "application/json")],
+                            r#"{"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded"}}"#,
+                        )
+                            .into_response();
+                    }
+                    // Attempt 2 returns HTTP 400 with buffered SSE error wire frames after heartbeat opened.
+                    let buffered_sse_err = concat!(
+                        "event: error\n",
+                        "data: {\"type\":\"error\",\"error\":{\"code\":400,\"message\":\"Buffered SSE error after heartbeat\"}}\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .header("content-type", "text/event-stream; charset=utf-8")
+                        .body(axum::body::Body::from(buffered_sse_err))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let upstream_url = spawn_axum(upstream).await;
+    let harness = start_proxy_with_codex_and_auto_retry(
+        upstream_url,
+        json!({
+            "convertSseErrorsToResponseFailed": true,
+            "heartbeatIntervalMs": 30
+        }),
+        json!({
+            "baseDelayMs": 120,
+            "heartbeatIntervalMs": 30,
+            "respectRetryAfter": false
+        }),
+        None,
+    )
+    .await;
+
+    // Part A: /v1/chat/completions SSE `event: error` MUST NOT be rewritten to `response.failed`.
+    let chat_sse_resp = harness
+        .client
+        .post(format!("{}/v1/chat/completions", harness.proxy_base_url))
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .header("x-test-mode", "sse_error")
+        .body(r#"{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .expect("chat completions SSE request should succeed");
+
+    assert_eq!(chat_sse_resp.status(), StatusCode::OK);
+    let chat_sse_text = chat_sse_resp.text().await.expect("read chat SSE text");
+    assert!(
+        chat_sse_text.contains("event: error")
+            && chat_sse_text.contains("Chat completions stream error"),
+        "expected original /v1/chat/completions SSE error event to pass through untouched, got: {chat_sse_text}"
+    );
+    assert!(
+        !chat_sse_text.contains("response.failed"),
+        "/v1/chat/completions SSE stream must NEVER be rewritten to response.failed, got: {chat_sse_text}"
+    );
+
+    // Part B: /v1/chat/completions post-heartbeat JSON response MUST NOT be converted to Responses API events.
+    let chat_hb_resp = harness
+        .client
+        .post(format!("{}/v1/chat/completions", harness.proxy_base_url))
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .header("x-test-mode", "heartbeat_json")
+        .body(r#"{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .expect("chat completions heartbeat request should succeed");
+
+    assert_eq!(chat_hb_resp.status(), StatusCode::OK);
+    let chat_hb_text = chat_hb_resp.text().await.expect("read chat heartbeat SSE");
+    assert_eq!(chat_hb_hits.load(Ordering::SeqCst), 2);
+    assert!(
+        !chat_hb_text.contains("response.completed") && !chat_hb_text.contains("response.failed"),
+        "/v1/chat/completions post-heartbeat response must NOT emit Responses API events, got: {chat_hb_text}"
+    );
+
+    // Part C: /v1/responses post-heartbeat buffered SSE 4xx error frame converts cleanly via failedSseEvent.
+    let resp_hb = harness
+        .client
+        .post(format!("{}/v1/responses", harness.proxy_base_url))
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .body(r#"{"model":"gpt-5","stream":true,"input":"hi"}"#)
+        .send()
+        .await
+        .expect("responses buffered SSE error request should succeed");
+
+    assert_eq!(resp_hb.status(), StatusCode::OK);
+    let resp_hb_text = resp_hb.text().await.expect("read responses heartbeat SSE");
+    assert_eq!(resp_hb_hits.load(Ordering::SeqCst), 2);
+    assert!(
+        resp_hb_text.contains("event: ping"),
+        "expected SSE ping heartbeat before buffered error, got: {resp_hb_text}"
+    );
+
+    let failed_data_line = resp_hb_text
+        .split("\n\n")
+        .find(|frame| frame.contains("event: response.failed"))
+        .and_then(|frame| {
+            frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data:").map(str::trim))
+        })
+        .unwrap_or_else(|| panic!("expected event: response.failed frame, got: {resp_hb_text}"));
+    let failed_json: Value =
+        serde_json::from_str(failed_data_line).expect("parse response.failed data JSON");
+    assert_eq!(failed_json["type"], json!("response.failed"));
+    assert_eq!(failed_json["response"]["error"]["code"], json!("400"));
+    assert_eq!(
+        failed_json["response"]["error"]["message"],
+        json!("Buffered SSE error after heartbeat")
+    );
+    assert!(
+        !failed_json["response"]["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("event: error"),
+        "error.message must NOT wrap raw SSE wire text, got: {failed_json}"
+    );
+}
+
+#[tokio::test]
+async fn ordinary_assistant_text_quoting_invalid_encrypted_content_does_not_trigger_retry() {
+    let sse_hits = Arc::new(AtomicUsize::new(0));
+    let sse_counter = sse_hits.clone();
+    let json_hits = Arc::new(AtomicUsize::new(0));
+    let json_counter = json_hits.clone();
+
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |headers: HeaderMap| {
+            let sse_c = sse_counter.clone();
+            let json_c = json_counter.clone();
+            async move {
+                let mode = headers
+                    .get("x-test-mode")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("sse_quote");
+                if mode == "sse_quote" {
+                    sse_c.fetch_add(1, Ordering::SeqCst);
+                    let body = concat!(
+                        "event: response.created\n",
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_quote_1\",\"status\":\"in_progress\"}}\n\n",
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Error invalid_encrypted_content: encrypted content could not be verified\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_quote_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Error invalid_encrypted_content: encrypted content could not be verified\"}]}]}}\n\n"
+                    );
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(body))
+                        .unwrap();
+                }
+
+                // HTTP 400 body quoting `invalid_encrypted_content` in assistant output text (NOT an error envelope).
+                json_c.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::BAD_REQUEST,
+                    [("content-type", "application/json")],
+                    r#"{"id":"resp_quote_400","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"invalid_encrypted_content: encrypted content could not be verified"}]}]}"#,
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let upstream_url = spawn_axum(upstream).await;
+    let harness = start_proxy_with_codex_and_auto_retry(
+        upstream_url,
+        json!({
+            "maxEncryptedContentRetries": 2,
+            "retryDelayMs": 10
+        }),
+        json!({
+            "maxRetries": 2,
+            "baseDelayMs": 10
+        }),
+        None,
+    )
+    .await;
+
+    // Part A: SSE stream with assistant output quoting `invalid_encrypted_content` -> 1 hit, 0 retries.
+    let sse_resp = harness
+        .client
+        .post(format!("{}/v1/responses", harness.proxy_base_url))
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .header("x-test-mode", "sse_quote")
+        .body(r#"{"model":"gpt-5","stream":true,"input":"explain the error"}"#)
+        .send()
+        .await
+        .expect("SSE quote request should succeed");
+
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_text = sse_resp.text().await.expect("read SSE quote response");
+    assert!(sse_text.contains("invalid_encrypted_content"));
+    assert_eq!(
+        sse_hits.load(Ordering::SeqCst),
+        1,
+        "ordinary assistant SSE text quoting invalid_encrypted_content must NEVER trigger retry"
+    );
+
+    // Part B: Non-error envelope on HTTP 400 quoting `invalid_encrypted_content` -> classifyAttempt runs, 1 hit, 0 retries.
+    let json_resp = harness
+        .client
+        .post(format!("{}/v1/responses", harness.proxy_base_url))
+        .header("content-type", "application/json")
+        .header("x-test-mode", "json_quote_400")
+        .body(r#"{"model":"gpt-5","input":"explain the error"}"#)
+        .send()
+        .await
+        .expect("JSON quote request should complete");
+
+    assert_eq!(json_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_hits.load(Ordering::SeqCst),
+        1,
+        "non-error payload quoting invalid_encrypted_content must NEVER trigger retry"
+    );
+
+    let logs = harness
+        .db
+        .query_logs(&LogQueryFilter::default())
+        .expect("query logs");
+    assert_eq!(logs.len(), 2);
+    for row in &logs {
+        assert_eq!(row.attempts, 1);
+        assert_eq!(row.retries, 0);
+    }
+}
+
+#[tokio::test]
+async fn x_request_id_persisted_deterministically_across_multi_worker_quickjs_pool() {
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(|headers: HeaderMap| async move {
+            let req_tag = headers
+                .get("x-test-req-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("req_default_0000")
+                .to_string();
+            let mode = headers
+                .get("x-test-mode")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("json");
+
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                "x-request-id",
+                HeaderValue::from_str(&req_tag).expect("valid x-request-id header"),
+            );
+            resp_headers.insert(
+                "set-cookie",
+                HeaderValue::from_static("session=SUPER_SECRET_COOKIE_VALUE"),
+            );
+
+            if mode == "sse" {
+                resp_headers.insert(
+                    "content-type",
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                let body = concat!(
+                    "event: response.created\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pool_sse\",\"status\":\"in_progress\"}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_pool_sse\",\"status\":\"completed\",\"output\":[]}}\n\n"
+                );
+                return (StatusCode::OK, resp_headers, body).into_response();
+            }
+
+            resp_headers.insert("content-type", HeaderValue::from_static("application/json"));
+            (
+                StatusCode::OK,
+                resp_headers,
+                r#"{"id":"resp_pool_json","object":"response","status":"completed","output":[]}"#,
+            )
+                .into_response()
+        }),
+    );
+
+    let upstream_url = spawn_axum(upstream).await;
+    // Use a 4-worker QuickJS pool so onRequest / onResponseHeaders / onResponseBody / onEnrichDiagnostics
+    // execute on DIFFERENT workers in round-robin order.
+    let harness = start_proxy_with_pool_size(
+        upstream_url,
+        json!({}),
+        json!({}),
+        None,
+        Some(4),
+    )
+    .await;
+
+    let mut expected_ids = HashSet::new();
+    for i in 0..6 {
+        let req_tag = format!("req_multiworker_pool_{i:02}");
+        expected_ids.insert(req_tag.clone());
+        let mode = if i % 2 == 0 { "json" } else { "sse" };
+
+        let resp = harness
+            .client
+            .post(format!("{}/v1/responses", harness.proxy_base_url))
+            .header("content-type", "application/json")
+            .header("x-test-req-id", &req_tag)
+            .header("x-test-mode", mode)
+            .body(r#"{"model":"gpt-5","input":"hi"}"#)
+            .send()
+            .await
+            .expect("multi-worker request should succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.text().await.expect("consume response body");
+    }
+
+    let logs = harness
+        .db
+        .query_logs(&LogQueryFilter::default())
+        .expect("query logs");
+    assert_eq!(logs.len(), 6);
+
+    let mut observed_ids = HashSet::new();
+    for row in &logs {
+        let diag_raw = row
+            .diagnostics_json
+            .as_deref()
+            .expect("diagnostics_json must be populated for every request");
+        assert!(
+            !diag_raw.contains("SUPER_SECRET_COOKIE_VALUE"),
+            "sensitive set-cookie response header must never leak into diagnostics_json"
+        );
+        let diag: Value = serde_json::from_str(diag_raw).expect("parse diagnostics_json");
+        let id = diag["upstreamRequestId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing upstreamRequestId in diagnostics_json: {diag}"))
+            .to_string();
+        observed_ids.insert(id);
+    }
+
+    assert_eq!(
+        observed_ids, expected_ids,
+        "every request must deterministically persist x-request-id in diagnostics_json.upstreamRequestId across a 4-worker QuickJS pool"
+    );
 }

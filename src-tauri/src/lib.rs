@@ -35,7 +35,30 @@ const ACTIVE_TOOLTIP_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REASON_CHARS: usize = 40;
 
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
+const TRAY_ICON_NORMAL_PNG: &[u8] = include_bytes!("../icons/tray.png");
+const TRAY_ICON_RETRYING_PNG: &[u8] = include_bytes!("../icons/tray-retrying.png");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayVisualState {
+    Normal,
+    Retrying,
+}
+
+fn tray_visual_state(snapshot: &LiveStatusSnapshot) -> TrayVisualState {
+    if snapshot.retrying_count > 0 {
+        TrayVisualState::Retrying
+    } else {
+        TrayVisualState::Normal
+    }
+}
+
+fn load_tray_icon(state: TrayVisualState) -> tauri::Result<Image<'static>> {
+    let bytes = match state {
+        TrayVisualState::Normal => TRAY_ICON_NORMAL_PNG,
+        TrayVisualState::Retrying => TRAY_ICON_RETRYING_PNG,
+    };
+    Ok(Image::from_bytes(bytes)?.to_owned())
+}
 
 /// Runtime discovery payload returned to the React UI via `get_runtime_info`.
 #[derive(Debug, Clone, Serialize)]
@@ -149,18 +172,31 @@ fn open_or_focus_main_window(app: &AppHandle) {
     }
 
     tracing::info!("recreating main WebView window on demand");
-    match WebviewWindowBuilder::new(
-        app,
-        MAIN_WINDOW_LABEL,
-        WebviewUrl::App("index.html".into()),
-    )
-    .title(WINDOW_TITLE)
-    .inner_size(WINDOW_WIDTH, WINDOW_HEIGHT)
-    .min_inner_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
-    .resizable(true)
-    .center()
-    .build()
-    {
+    let make_builder = || {
+        WebviewWindowBuilder::new(
+            app,
+            MAIN_WINDOW_LABEL,
+            WebviewUrl::App("index.html".into()),
+        )
+        .title(WINDOW_TITLE)
+        .inner_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+        .min_inner_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
+        .resizable(true)
+        .center()
+    };
+
+    let builder = match app.default_window_icon().cloned() {
+        Some(icon) => match make_builder().icon(icon) {
+            Ok(with_icon) => with_icon,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to set default icon on recreated main window");
+                make_builder()
+            }
+        },
+        None => make_builder(),
+    };
+
+    match builder.build() {
         Ok(window) => {
             let _ = window.show();
             let _ = window.set_focus();
@@ -249,7 +285,7 @@ fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<()>
         ],
     )?;
 
-    let icon = Image::from_bytes(TRAY_ICON_PNG)?;
+    let icon = load_tray_icon(TrayVisualState::Normal)?;
     let initial_tooltip = format_tray_tooltip(
         &LiveStatusSnapshot {
             updated_at: String::new(),
@@ -312,7 +348,7 @@ fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<()>
     Ok(())
 }
 
-/// Spawns an event-driven tray tooltip updater that uses zero polling CPU when idle
+/// Spawns an event-driven tray tooltip & icon updater that uses zero polling CPU when idle
 /// and refreshes every 2s only while active/retrying requests exist.
 fn spawn_tray_tooltip_task(
     app_handle: AppHandle,
@@ -326,18 +362,41 @@ fn spawn_tray_tooltip_task(
         let initial = live.status_snapshot();
         let mut has_active = initial.active_count > 0;
         let mut last_tooltip = format_tray_tooltip(&initial, &proxy_host, proxy_port);
+        let mut last_visual_state = TrayVisualState::Normal;
 
-        let update_tooltip = |snapshot: &LiveStatusSnapshot, last: &mut String| {
-            let next = format_tray_tooltip(snapshot, &proxy_host, proxy_port);
-            if *last != next {
-                if let Some(tray) = app_handle.tray_by_id(TRAY_ID)
-                    && let Err(err) = tray.set_tooltip(Some(next.as_str()))
-                {
-                    tracing::debug!(error = %err, "failed to update tray tooltip");
+        let update_tray = |snapshot: &LiveStatusSnapshot,
+                           last_tip: &mut String,
+                           last_state: &mut TrayVisualState| {
+            let next_tip = format_tray_tooltip(snapshot, &proxy_host, proxy_port);
+            let next_state = tray_visual_state(snapshot);
+            if *last_tip == next_tip && *last_state == next_state {
+                return;
+            }
+            if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+                if *last_tip != next_tip {
+                    if let Err(err) = tray.set_tooltip(Some(next_tip.as_str())) {
+                        tracing::debug!(error = %err, "failed to update tray tooltip");
+                    }
+                    *last_tip = next_tip;
                 }
-                *last = next;
+                if *last_state != next_state {
+                    match load_tray_icon(next_state) {
+                        Ok(icon) => {
+                            if let Err(err) = tray.set_icon(Some(icon)) {
+                                tracing::debug!(error = %err, "failed to update tray icon");
+                            } else {
+                                *last_state = next_state;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "failed to decode tray icon");
+                        }
+                    }
+                }
             }
         };
+
+        update_tray(&initial, &mut last_tooltip, &mut last_visual_state);
 
         loop {
             if !has_active {
@@ -350,7 +409,7 @@ fn spawn_tray_tooltip_task(
                             Ok(_) | Err(RecvError::Lagged(_)) => {
                                 let snapshot = live.status_snapshot();
                                 has_active = snapshot.active_count > 0;
-                                update_tooltip(&snapshot, &mut last_tooltip);
+                                update_tray(&snapshot, &mut last_tooltip, &mut last_visual_state);
                             }
                             Err(RecvError::Closed) => break,
                         }
@@ -366,7 +425,7 @@ fn spawn_tray_tooltip_task(
                             Ok(_) | Err(RecvError::Lagged(_)) => {
                                 let snapshot = live.status_snapshot();
                                 has_active = snapshot.active_count > 0;
-                                update_tooltip(&snapshot, &mut last_tooltip);
+                                update_tray(&snapshot, &mut last_tooltip, &mut last_visual_state);
                             }
                             Err(RecvError::Closed) => break,
                         }
@@ -374,7 +433,7 @@ fn spawn_tray_tooltip_task(
                     _ = tokio::time::sleep(ACTIVE_TOOLTIP_REFRESH_INTERVAL) => {
                         let snapshot = live.status_snapshot();
                         has_active = snapshot.active_count > 0;
-                        update_tooltip(&snapshot, &mut last_tooltip);
+                        update_tray(&snapshot, &mut last_tooltip, &mut last_visual_state);
                     }
                 }
             }
@@ -647,5 +706,45 @@ mod tests {
             format_tray_tooltip(&retrying, "127.0.0.1", 17890),
             "Firefly · 萤火\n重试中 1 个请求 · AnyRouter 第 3 次尝试 (http_429)"
         );
+    }
+
+    #[test]
+    fn tray_visual_state_tracks_retrying_requests() {
+        let idle = LiveStatusSnapshot {
+            updated_at: String::new(),
+            active_count: 0,
+            retrying_count: 0,
+            requests: Vec::new(),
+        };
+        assert_eq!(tray_visual_state(&idle), TrayVisualState::Normal);
+
+        let streaming = LiveStatusSnapshot {
+            updated_at: String::new(),
+            active_count: 2,
+            retrying_count: 0,
+            requests: Vec::new(),
+        };
+        assert_eq!(tray_visual_state(&streaming), TrayVisualState::Normal);
+
+        let retrying = LiveStatusSnapshot {
+            updated_at: String::new(),
+            active_count: 2,
+            retrying_count: 1,
+            requests: Vec::new(),
+        };
+        assert_eq!(tray_visual_state(&retrying), TrayVisualState::Retrying);
+    }
+
+    #[test]
+    fn embedded_tray_icons_decode_as_64x64_rgba() {
+        let normal = load_tray_icon(TrayVisualState::Normal).expect("decode normal tray icon");
+        assert_eq!(normal.width(), 64);
+        assert_eq!(normal.height(), 64);
+
+        let retrying =
+            load_tray_icon(TrayVisualState::Retrying).expect("decode retrying tray icon");
+        assert_eq!(retrying.width(), 64);
+        assert_eq!(retrying.height(), 64);
+        assert_ne!(normal.rgba(), retrying.rgba());
     }
 }

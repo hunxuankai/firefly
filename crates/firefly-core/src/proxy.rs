@@ -101,10 +101,17 @@ struct CachedClient {
     client: reqwest::Client,
 }
 
-/// Thread-safe cache of per-site [`reqwest::Client`] instances keyed by site ID and effective proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FetchClientKey {
+    proxy_url: Option<String>,
+    follow_redirects: bool,
+}
+
+/// Thread-safe cache of per-site and plugin-fetch [`reqwest::Client`] instances.
 #[derive(Default)]
 pub struct SiteClientPool {
     clients: Arc<RwLock<HashMap<String, CachedClient>>>,
+    fetch_clients: Arc<RwLock<HashMap<FetchClientKey, reqwest::Client>>>,
 }
 
 impl SiteClientPool {
@@ -136,6 +143,44 @@ impl SiteClientPool {
         }
 
         builder.build().context("failed to build reqwest client")
+    }
+
+    /// Returns a cached [`reqwest::Client`] for plugin `http.fetch` calls keyed by
+    /// normalized proxy URL and redirect policy.
+    pub fn fetch_client(
+        &self,
+        proxy_url: Option<&str>,
+        follow_redirects: bool,
+    ) -> Result<reqwest::Client> {
+        let normalized_proxy = proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let key = FetchClientKey {
+            proxy_url: normalized_proxy.clone(),
+            follow_redirects,
+        };
+
+        {
+            let guard = self
+                .fetch_clients
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(client) = guard.get(&key) {
+                return Ok(client.clone());
+            }
+        }
+
+        let client = Self::build_client(normalized_proxy.as_deref(), follow_redirects)?;
+        let mut guard = self
+            .fetch_clients
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        let entry = guard.entry(key).or_insert(client);
+        Ok(entry.clone())
     }
 
     /// Returns a cached [`reqwest::Client`] for `site`, rebuilding it if the effective proxy URL changed.
@@ -186,6 +231,11 @@ impl SiteClientPool {
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
         guard.clear();
+        let mut fetch_guard = self
+            .fetch_clients
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        fetch_guard.clear();
     }
 }
 

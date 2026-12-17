@@ -71,11 +71,38 @@ pub struct PoolMetrics {
     pub errors: u64,
 }
 
-struct QuickJsWorker {
+struct PluginContextSlot {
+    code_hash: String,
     ctx: AsyncContext,
+}
+
+struct QuickJsWorker {
+    // IMPORTANT: `contexts` MUST be declared before `rt` so Rust drops every
+    // `AsyncContext` BEFORE dropping the owning `AsyncRuntime`.
+    contexts: HashMap<String, PluginContextSlot>,
     rt: AsyncRuntime,
     invocations: u64,
-    loaded_versions: HashMap<String, String>,
+}
+
+async fn create_bootstrapped_context(rt: &AsyncRuntime) -> Result<AsyncContext> {
+    let ctx = AsyncContext::full(rt)
+        .await
+        .context("failed to create QuickJS AsyncContext")?;
+
+    let bootstrap_res: Result<(), String> = ctx
+        .with(|ctx| {
+            ctx.eval::<(), _>(PROTOCOLS_JS_BOOTSTRAP)
+                .catch(&ctx)
+                .map_err(|e| e.to_string())
+        })
+        .await;
+    if let Err(err) = bootstrap_res {
+        return Err(anyhow!(
+            "failed to evaluate QuickJS protocol bootstrap: {err}"
+        ));
+    }
+
+    Ok(ctx)
 }
 
 impl QuickJsWorker {
@@ -84,26 +111,10 @@ impl QuickJsWorker {
         rt.set_memory_limit(config.memory_limit_bytes).await;
         rt.set_max_stack_size(config.max_stack_size_bytes).await;
 
-        let ctx = AsyncContext::full(&rt)
-            .await
-            .context("failed to create QuickJS AsyncContext")?;
-
-        let bootstrap_res: Result<(), String> = ctx
-            .with(|ctx| {
-                ctx.eval::<(), _>(PROTOCOLS_JS_BOOTSTRAP)
-                    .catch(&ctx)
-                    .map_err(|e| e.to_string())
-            })
-            .await;
-        if let Err(err) = bootstrap_res {
-            return Err(anyhow!("failed to evaluate QuickJS protocol bootstrap: {err}"));
-        }
-
         Ok(Self {
+            contexts: HashMap::new(),
             rt,
-            ctx,
             invocations: 0,
-            loaded_versions: HashMap::new(),
         })
     }
 }
@@ -181,7 +192,14 @@ impl QuickJsPool {
 
     /// Validates that `code` parses and exports a valid plugin object inside an isolated QuickJS worker.
     pub async fn validate_plugin_code(&self, plugin_id: &str, code: &str) -> Result<()> {
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .context("QuickJS pool semaphore closed")?;
+
         let worker = QuickJsWorker::create(&self.config).await?;
+        let ctx = create_bootstrapped_context(&worker.rt).await?;
         let deadline = Instant::now() + Duration::from_millis(self.config.default_timeout_ms);
         let timed_out = Arc::new(AtomicBool::new(false));
         let timed_out_ih = timed_out.clone();
@@ -199,8 +217,7 @@ impl QuickJsPool {
 
         let id_owned = plugin_id.to_string();
         let code_owned = code.to_string();
-        let res: Result<(), String> = worker
-            .ctx
+        let res: Result<(), String> = ctx
             .with(|ctx| {
                 let loader: Function = ctx
                     .globals()
@@ -216,6 +233,8 @@ impl QuickJsPool {
             .await;
 
         worker.rt.set_interrupt_handler(None).await;
+        drop(ctx);
+        drop(worker);
 
         if timed_out.load(Ordering::Relaxed) {
             return Err(anyhow!(
@@ -297,15 +316,19 @@ impl QuickJsPool {
 
         let plugin_id = plugin.manifest.id.clone();
         let code_hash = plugin.code_hash();
-        let needs_load = worker
-            .loaded_versions
-            .get(&plugin_id)
-            .is_none_or(|loaded| loaded != &code_hash);
-        let plugin_code = if needs_load {
-            Some(plugin.code.clone())
-        } else {
-            None
+        let existing_slot = match worker.contexts.remove(&plugin_id) {
+            Some(slot) if slot.code_hash == code_hash => Some(slot),
+            _ => None,
         };
+        let (plugin_ctx, plugin_code) = match existing_slot {
+            Some(slot) => (slot.ctx, None),
+            None => (
+                create_bootstrapped_context(&worker.rt).await?,
+                Some(plugin.code.clone()),
+            ),
+        };
+        let loaded_ok = Arc::new(AtomicBool::new(plugin_code.is_none()));
+        let loaded_ok_exec = loaded_ok.clone();
 
         let input_str = serde_json::to_string(&input_json)
             .context("failed to serialize plugin hook input")?;
@@ -330,7 +353,7 @@ impl QuickJsPool {
         let hook_name_owned = hook_name.to_string();
         let plugin_id_for_js = plugin_id.clone();
 
-        let exec_fut = async_with!(worker.ctx => |ctx| {
+        let exec_fut = async_with!(plugin_ctx => |ctx| {
             if let Some(code_src) = plugin_code {
                 let loader: Function = ctx
                     .globals()
@@ -341,6 +364,7 @@ impl QuickJsPool {
                     .call::<_, bool>((plugin_id_for_js.clone(), code_src))
                     .catch(&ctx)
                     .map_err(|e| e.to_string())?;
+                loaded_ok_exec.store(true, Ordering::Relaxed);
             }
 
             let host_obj = build_host_object(&ctx, bridge_state)
@@ -387,9 +411,6 @@ impl QuickJsPool {
             res = exec_fut => {
                 match res {
                     Ok(maybe_json) => {
-                        if needs_load {
-                            worker.loaded_versions.insert(plugin_id.clone(), code_hash);
-                        }
                         match maybe_json {
                             None => Ok(None),
                             Some(raw) => serde_json::from_str::<Value>(&raw)
@@ -398,17 +419,16 @@ impl QuickJsPool {
                         }
                     }
                     Err(err_str) => {
-                        let lower = err_str.to_ascii_lowercase();
-                        if timed_out.load(Ordering::Relaxed) || lower.contains("interrupted") {
+                        if cancelled.load(Ordering::Relaxed) {
                             tainted = true;
-                            if cancelled.load(Ordering::Relaxed) {
-                                Err(anyhow!("plugin '{plugin_id}' hook '{hook_name}' cancelled"))
-                            } else {
-                                self.timeouts.fetch_add(1, Ordering::Relaxed);
-                                self.errors.fetch_add(1, Ordering::Relaxed);
-                                Err(anyhow!("plugin '{plugin_id}' hook '{hook_name}' timed out after {timeout_ms}ms"))
-                            }
+                            Err(anyhow!("plugin '{plugin_id}' hook '{hook_name}' cancelled"))
+                        } else if timed_out.load(Ordering::Relaxed) {
+                            tainted = true;
+                            self.timeouts.fetch_add(1, Ordering::Relaxed);
+                            self.errors.fetch_add(1, Ordering::Relaxed);
+                            Err(anyhow!("plugin '{plugin_id}' hook '{hook_name}' timed out after {timeout_ms}ms"))
                         } else {
+                            let lower = err_str.to_ascii_lowercase();
                             if lower.contains("out of memory") || lower.contains("stack overflow") {
                                 tainted = true;
                             }
@@ -422,6 +442,7 @@ impl QuickJsPool {
 
         // Return healthy worker (with periodic GC / rotation) or replace tainted worker.
         if tainted {
+            drop(plugin_ctx);
             drop(worker);
             self.rotations.fetch_add(1, Ordering::Relaxed);
             if let Ok(fresh) = QuickJsWorker::create(&self.config).await {
@@ -429,6 +450,17 @@ impl QuickJsPool {
                 guard.push(fresh);
             }
         } else {
+            if loaded_ok.load(Ordering::Relaxed) {
+                worker.contexts.insert(
+                    plugin_id,
+                    PluginContextSlot {
+                        code_hash,
+                        ctx: plugin_ctx,
+                    },
+                );
+            } else {
+                drop(plugin_ctx);
+            }
             worker.rt.set_interrupt_handler(None).await;
             worker.invocations += 1;
 

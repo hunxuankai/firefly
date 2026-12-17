@@ -100,7 +100,7 @@ impl PluginManifest {
             );
         }
 
-        if !is_valid_plugin_slug(&self.id) {
+        if !is_valid_plugin_id(&self.id) {
             bail!(
                 "invalid plugin id '{}': must match ^[a-z0-9][a-z0-9-]{{0,63}}$",
                 self.id
@@ -272,7 +272,8 @@ impl LoadedPlugin {
     }
 }
 
-fn is_valid_plugin_slug(id: &str) -> bool {
+/// Validates that `id` is a safe plugin slug (`^[a-z0-9][a-z0-9-]{0,63}$`).
+pub fn is_valid_plugin_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
         return false;

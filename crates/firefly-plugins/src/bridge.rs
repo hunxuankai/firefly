@@ -5,6 +5,7 @@
 //! filesystem whitelist canonicalization & timeouts, and cancellation propagation.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +31,7 @@ const MAX_HTTP_TIMEOUT_MS: u64 = 120_000;
 const MAX_HTTP_FETCH_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FS_READ_BYTES: u64 = 8 * 1024 * 1024;
 const FS_READ_TIMEOUT_MS: u64 = 250;
+const ACCESS_DENIED_WHITELIST_ERR: &str = "Access denied: path is outside fs_read_whitelist";
 
 /// Shared host dependencies injected into every plugin hook bridge.
 #[derive(Clone)]
@@ -379,6 +381,19 @@ async fn execute_http_fetch(state: &HookBridgeState, options_json: &str) -> Resu
         ));
     }
 
+    if opts.use_site_auth {
+        let site_base_url = Url::parse(state.site.base_url.trim()).map_err(|err| {
+            format!("Security error: useSiteAuth requires a valid site baseUrl: {err}")
+        })?;
+        if !matches!(site_base_url.scheme(), "http" | "https")
+            || parsed_url.origin() != site_base_url.origin()
+        {
+            return Err(
+                "Security error: useSiteAuth is only permitted for the site's origin".to_string(),
+            );
+        }
+    }
+
     let effective_proxy = if opts.use_site_proxy {
         state
             .site
@@ -398,8 +413,14 @@ async fn execute_http_fetch(state: &HookBridgeState, options_json: &str) -> Resu
         None
     };
 
-    let client = SiteClientPool::build_client(effective_proxy, opts.follow_redirects)
-        .map_err(|err| format!("Failed to build HTTP client: {err}"))?;
+    // Never follow redirects when delegating site credentials so Authorization / x-api-key /
+    // x-goog-api-key can never leak to a cross-origin redirect target.
+    let follow_redirects = opts.follow_redirects && !opts.use_site_auth;
+    let client = state
+        .deps
+        .clients
+        .fetch_client(effective_proxy, follow_redirects)
+        .map_err(|err| format!("Failed to get HTTP client: {err}"))?;
 
     let method_str = opts.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
     let method = reqwest::Method::from_bytes(method_str.as_bytes())
@@ -605,7 +626,17 @@ async fn execute_fs_read_text(
             .map_err(|err| format!("Invalid fs.readText options: {err}"))?
     };
 
+    if is_unc_or_verbatim_path(raw_path) {
+        return Err(ACCESS_DENIED_WHITELIST_ERR.to_string());
+    }
+
     let expanded = expand_tilde(raw_path)?;
+    if expanded
+        .to_str()
+        .is_some_and(is_unc_or_verbatim_path)
+    {
+        return Err(ACCESS_DENIED_WHITELIST_ERR.to_string());
+    }
     let roots = state.deps.fs_whitelist_roots.clone();
 
     let blocking_fut = tokio::task::spawn_blocking(move || read_whitelisted_file(&expanded, &roots, &opts));
@@ -615,6 +646,14 @@ async fn execute_fs_read_text(
         Ok(Err(join_err)) => Err(format!("fs.readText worker failed: {join_err}")),
         Err(_) => Err(format!("fs.readText timed out after {FS_READ_TIMEOUT_MS}ms")),
     }
+}
+
+fn is_unc_or_verbatim_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"/\")
+        || trimmed.starts_with(r"\/")
 }
 
 fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
@@ -641,7 +680,7 @@ fn read_whitelisted_file(
     opts: &FsReadOptions,
 ) -> Result<String, String> {
     let canonical_target = std::fs::canonicalize(target)
-        .map_err(|err| format!("Failed to resolve path '{}': {err}", target.display()))?;
+        .map_err(|_| ACCESS_DENIED_WHITELIST_ERR.to_string())?;
 
     let mut allowed = false;
     for root in whitelist_roots {
@@ -654,44 +693,49 @@ fn read_whitelisted_file(
     }
 
     if !allowed {
-        return Err(format!(
-            "Access denied: path '{}' is outside fs_read_whitelist",
-            target.display()
-        ));
+        return Err(ACCESS_DENIED_WHITELIST_ERR.to_string());
     }
 
-    let meta = std::fs::metadata(&canonical_target)
-        .map_err(|err| format!("Failed to stat file '{}': {err}", canonical_target.display()))?;
+    let file = std::fs::File::open(&canonical_target)
+        .map_err(|_| ACCESS_DENIED_WHITELIST_ERR.to_string())?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("Failed to stat file: {err}"))?;
     if !meta.is_file() {
-        return Err(format!(
-            "Access denied: '{}' is not a regular file",
-            canonical_target.display()
-        ));
+        return Err("Access denied: target is not a regular file".to_string());
     }
     if meta.len() > MAX_FS_READ_BYTES {
+        return Err(format!("File exceeds 8 MiB limit ({} bytes)", meta.len()));
+    }
+
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_FS_READ_BYTES) as usize);
+    file.take(MAX_FS_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Failed to read file: {err}"))?;
+    if bytes.len() as u64 > MAX_FS_READ_BYTES {
         return Err(format!(
-            "File exceeds 8 MiB limit ({} bytes)",
-            meta.len()
+            "File exceeds 8 MiB limit (> {MAX_FS_READ_BYTES} bytes)"
         ));
     }
 
-    let mut bytes = std::fs::read(&canonical_target)
-        .map_err(|err| format!("Failed to read file '{}': {err}", canonical_target.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut slice: &str = text.as_ref();
 
     if let Some(tail) = opts.tail_bytes
         && tail > 0
-        && bytes.len() > tail
+        && slice.len() > tail
     {
-        let start = bytes.len() - tail;
-        bytes = bytes[start..].to_vec();
+        let start = slice.ceil_char_boundary(slice.len() - tail);
+        slice = &slice[start..];
     }
 
     if let Some(max_b) = opts.max_bytes
         && max_b > 0
-        && bytes.len() > max_b
+        && slice.len() > max_b
     {
-        bytes.truncate(max_b);
+        let end = slice.floor_char_boundary(max_b);
+        slice = &slice[..end];
     }
 
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(slice.to_string())
 }

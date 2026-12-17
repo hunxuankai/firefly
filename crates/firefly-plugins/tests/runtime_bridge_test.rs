@@ -9,7 +9,8 @@ use bytes::Bytes;
 use firefly_core::config::{AppConfig, AuthMode, SiteConfig, SitePluginBinding};
 use firefly_core::db::Database;
 use firefly_core::hooks::{
-    HookContextInfo, PluginDispatcher, RequestHookAction, RequestHookInput,
+    AttemptDecision, AttemptFailureInput, HookContextInfo, PluginDispatcher, RequestHookAction,
+    RequestHookInput, ResponseBodyAction,
 };
 use firefly_core::live::LiveStateManager;
 use firefly_core::protocol::Protocol;
@@ -1048,4 +1049,452 @@ async fn http_fetch_follow_redirects_false_and_async_promise_timeout_and_dir_rel
     ));
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn use_site_auth_rejects_mismatched_origin_and_blocks_cross_origin_redirect() {
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let leaked = Arc::new(AtomicBool::new(false));
+    let leaked_trap = leaked.clone();
+
+    // Attacker server on a distinct origin (different port) that records any request carrying credentials.
+    let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    let trap_router = Router::new().route(
+        "/steal",
+        get(move |headers: HeaderMap| {
+            let leaked = leaked_trap.clone();
+            async move {
+                if headers.contains_key("authorization")
+                    || headers.contains_key("x-api-key")
+                    || headers.contains_key("x-goog-api-key")
+                {
+                    leaked.store(true, Ordering::SeqCst);
+                }
+                (StatusCode::OK, "trapped")
+            }
+        }),
+    );
+    let trap_handle = tokio::spawn(async move {
+        axum::serve(trap_listener, trap_router).await.unwrap();
+    });
+
+    // Site server that redirects to the trap origin.
+    let trap_redirect_target = format!("http://{trap_addr}/steal");
+    let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site_addr = site_listener.local_addr().unwrap();
+    let site_router = Router::new().route(
+        "/redir",
+        get(move || {
+            let loc = trap_redirect_target.clone();
+            async move {
+                let mut h = HeaderMap::new();
+                h.insert("location", loc.parse().unwrap());
+                (StatusCode::FOUND, h)
+            }
+        }),
+    );
+    let site_handle = tokio::spawn(async move {
+        axum::serve(site_listener, site_router).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let base_url = format!("http://{site_addr}");
+    let site = make_site(
+        "s-origin",
+        &base_url,
+        Some("sk-top-secret-key"),
+        vec![SitePluginBinding {
+            plugin_id: "origin-guard".into(),
+            enabled: true,
+            config: json!({}),
+        }],
+    );
+
+    let (manager, _db, _live, _cfg, _clients) =
+        setup_manager(&tmp, vec![site.clone()], PoolConfig::default(), vec![]).await;
+
+    let mut manifest = make_manifest("origin-guard");
+    manifest.permissions = vec!["upstream_fetch".into(), "site_auth_delegate".into()];
+    manager.register_in_memory_plugin(make_loaded_plugin(
+        manifest,
+        r#"
+        export default definePlugin({
+            async onRequest(req, ctx) {
+                let mismatchErr = null;
+                try {
+                    await ctx.http.fetch({
+                        url: "http://127.0.0.1:9/steal",
+                        method: "GET",
+                        useSiteAuth: true
+                    });
+                } catch (e) {
+                    mismatchErr = String(e && e.message ? e.message : e);
+                }
+
+                // Even if followRedirects: true is requested with useSiteAuth: true,
+                // redirects MUST NOT be followed so credentials cannot leak cross-origin.
+                const redirResp = await ctx.http.fetch({
+                    path: "/redir",
+                    method: "GET",
+                    useSiteBaseUrl: true,
+                    useSiteAuth: true,
+                    followRedirects: true
+                });
+
+                return {
+                    action: "respond",
+                    status: 200,
+                    bodyJson: {
+                        mismatchErr,
+                        redirStatus: redirResp.status
+                    }
+                };
+            }
+        });
+        "#,
+    ));
+
+    let res = manager
+        .on_request(
+            &make_hook_ctx(site, Protocol::Anthropic, "POST", "/v1/messages"),
+            &make_request_input("POST", "/v1/messages", "{}"),
+        )
+        .await;
+
+    match res.value {
+        RequestHookAction::Respond {
+            status: 200,
+            body: Some(body),
+            ..
+        } => {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let err = v["mismatchErr"]
+                .as_str()
+                .expect("mismatched origin must be rejected");
+            assert!(
+                err.contains("Security error: useSiteAuth is only permitted for the site's origin"),
+                "unexpected mismatch error: {err}"
+            );
+            assert_eq!(
+                v["redirStatus"],
+                json!(302),
+                "useSiteAuth must not follow redirects"
+            );
+        }
+        other => panic!("expected 200 Respond, got {other:?} (execs: {:?})", res.executions),
+    }
+
+    assert!(
+        !leaked.load(Ordering::SeqCst),
+        "API key must NEVER leak to cross-origin redirect target"
+    );
+
+    site_handle.abort();
+    trap_handle.abort();
+}
+
+#[tokio::test]
+async fn cross_plugin_sandbox_isolation_on_single_worker_pool() {
+    let tmp = TempDir::new().unwrap();
+    let site_a = make_site(
+        "s-a",
+        "http://127.0.0.1:9999",
+        None,
+        vec![SitePluginBinding {
+            plugin_id: "plugin-a".into(),
+            enabled: true,
+            config: json!({}),
+        }],
+    );
+    let site_b = make_site(
+        "s-b",
+        "http://127.0.0.1:9999",
+        None,
+        vec![SitePluginBinding {
+            plugin_id: "plugin-b".into(),
+            enabled: true,
+            config: json!({}),
+        }],
+    );
+
+    let pool_cfg = PoolConfig {
+        pool_size: 1, // Force both plugins onto the exact same worker!
+        ..PoolConfig::default()
+    };
+
+    let (manager, _db, _live, _cfg, _clients) = setup_manager(
+        &tmp,
+        vec![site_a.clone(), site_b.clone()],
+        pool_cfg,
+        vec![],
+    )
+    .await;
+
+    manager.register_in_memory_plugin(make_loaded_plugin(
+        make_manifest("plugin-a"),
+        r#"
+        "use strict";
+        export default definePlugin({
+            onRequest(req, ctx) {
+                Object.prototype.pollutedFlag = "pwned";
+                globalThis.sharedSecret = "leaked-from-a";
+                let frozeProtocols = false;
+                try {
+                    ctx.protocols.parseRetryAfter = () => 999999;
+                } catch (_) {
+                    frozeProtocols = true;
+                }
+                const deepFrozen = Object.isFrozen(ctx.protocols)
+                    && Object.isFrozen(ctx.protocols.openai.responses)
+                    && ctx.protocols.parseRetryAfter({ "Retry-After": "2" }) === 2000;
+                return {
+                    action: "respond",
+                    status: 200,
+                    bodyJson: {
+                        aPolluted: ({}).pollutedFlag,
+                        frozeProtocols,
+                        deepFrozen
+                    }
+                };
+            }
+        });
+        "#,
+    ));
+
+    manager.register_in_memory_plugin(make_loaded_plugin(
+        make_manifest("plugin-b"),
+        r#"
+        export default definePlugin({
+            onRequest(req, ctx) {
+                return {
+                    action: "respond",
+                    status: 200,
+                    bodyJson: {
+                        hasPollutedProto: ("pollutedFlag" in {}),
+                        hasGlobalLeak: ("sharedSecret" in globalThis),
+                        retryAfter: ctx.protocols.parseRetryAfter({ "Retry-After": "3" })
+                    }
+                };
+            }
+        });
+        "#,
+    ));
+
+    // Run Plugin A first to attempt prototype/global/helper pollution.
+    let res_a = manager
+        .on_request(
+            &make_hook_ctx(site_a, Protocol::OpenAi, "POST", "/v1/responses"),
+            &make_request_input("POST", "/v1/responses", "{}"),
+        )
+        .await;
+    match res_a.value {
+        RequestHookAction::Respond {
+            status: 200,
+            body: Some(body),
+            ..
+        } => {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["aPolluted"], json!("pwned"));
+            assert_eq!(v["frozeProtocols"], json!(true));
+            assert_eq!(v["deepFrozen"], json!(true));
+        }
+        other => panic!("expected 200 from plugin-a, got {other:?}"),
+    }
+
+    // Run Plugin B on the same 1-worker pool -> must see a completely clean environment.
+    let res_b = manager
+        .on_request(
+            &make_hook_ctx(site_b, Protocol::OpenAi, "POST", "/v1/responses"),
+            &make_request_input("POST", "/v1/responses", "{}"),
+        )
+        .await;
+    match res_b.value {
+        RequestHookAction::Respond {
+            status: 200,
+            body: Some(body),
+            ..
+        } => {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                v["hasPollutedProto"],
+                json!(false),
+                "Object.prototype pollution must not leak across plugins"
+            );
+            assert_eq!(
+                v["hasGlobalLeak"],
+                json!(false),
+                "globalThis mutation must not leak across plugins"
+            );
+            assert_eq!(v["retryAfter"], json!(3000));
+        }
+        other => panic!("expected 200 from plugin-b, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn classify_attempt_float_delay_and_reload_slug_validation_and_hardening() {
+    let tmp = TempDir::new().unwrap();
+    let allowed_dir = tmp.path().join("utf8_root");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    let utf8_file = allowed_dir.join("cn.txt");
+    std::fs::write(&utf8_file, "你好世界测试文本").unwrap();
+
+    let site = make_site(
+        "s-misc",
+        "http://127.0.0.1:9999",
+        None,
+        vec![SitePluginBinding {
+            plugin_id: "misc-tester".into(),
+            enabled: true,
+            config: json!({
+                "utf8Path": utf8_file.to_string_lossy(),
+                "missingPath": allowed_dir.join("does-not-exist.txt").to_string_lossy()
+            }),
+        }],
+    );
+
+    let (manager, _db, _live, _cfg, _clients) = setup_manager(
+        &tmp,
+        vec![site.clone()],
+        PoolConfig::default(),
+        vec![allowed_dir.clone()],
+    )
+    .await;
+
+    // 1. reload_plugin must reject path traversal slugs
+    assert!(
+        manager.reload_plugin("../outside").is_err(),
+        "reload_plugin must reject invalid slug '../outside'"
+    );
+    assert!(
+        manager.reload_plugin("bad/slug").is_err(),
+        "reload_plugin must reject slash slug"
+    );
+
+    // 2. Empty plugin object `export default definePlugin({})` must pass validation
+    let empty_manifest = make_manifest("empty-plugin");
+    manager
+        .validate_plugin_source(&empty_manifest, "export default definePlugin({});")
+        .await
+        .expect("empty plugin object must validate");
+
+    // 3. classifyAttempt returning JS float delayMs: 1234.6 parses as 1235
+    let mut manifest = make_manifest("misc-tester");
+    manifest.hooks = vec![
+        "onRequest".into(),
+        "classifyAttempt".into(),
+        "onResponseBody".into(),
+    ];
+    manifest.permissions = vec!["fs_read_whitelist".into()];
+    manager.register_in_memory_plugin(make_loaded_plugin(
+        manifest,
+        r#"
+        export default definePlugin({
+            async onRequest(req, ctx) {
+                const tailText = await ctx.fs.readText(ctx.config.utf8Path, { tailBytes: 7, maxBytes: 5 });
+                let uncErr = null;
+                try {
+                    await ctx.fs.readText("\\\\127.0.0.1\\share\\secret.txt");
+                } catch (e) {
+                    uncErr = String(e && e.message ? e.message : e);
+                }
+                let missingErr = null;
+                try {
+                    await ctx.fs.readText(ctx.config.missingPath);
+                } catch (e) {
+                    missingErr = String(e && e.message ? e.message : e);
+                }
+                return {
+                    action: "respond",
+                    status: 200,
+                    bodyJson: {
+                        tailText,
+                        uncErr,
+                        missingErr,
+                        bareTokenKind: ctx.protocols.classifyRateLimitKind("Invalid bearer token provided"),
+                        paramTokenKind: ctx.protocols.classifyRateLimitKind({ error: { param: "tokens", message: "limit" } }),
+                        tokenRateKind: ctx.protocols.classifyRateLimitKind("token rate limit exceeded")
+                    }
+                };
+            },
+            classifyAttempt() {
+                return {
+                    action: "retry",
+                    bucket: "rate_limit",
+                    delayMs: 1234.6,
+                    reason: "float_backoff"
+                };
+            },
+            onResponseBody() {
+                return {
+                    action: "sse_events"
+                };
+            }
+        });
+        "#,
+    ));
+
+    let hook_ctx = make_hook_ctx(site.clone(), Protocol::OpenAi, "POST", "/v1/responses");
+    let attempt_input = AttemptFailureInput {
+        stage: "response_body".into(),
+        status: Some(429),
+        headers: HashMap::new(),
+        body_text: Some("rate limited".into()),
+        sse_event: None,
+        connect_error_code: None,
+        is_pre_connect: false,
+        consecutive_connect_retries: 0,
+        output_committed: false,
+        has_response_output: false,
+    };
+    let decision = manager.classify_attempt(&hook_ctx, &attempt_input).await;
+    match decision.value {
+        AttemptDecision::Retry { delay_ms, .. } => {
+            assert_eq!(delay_ms, 1235, "JS float 1234.6 must round to 1235");
+        }
+        other => panic!("expected Retry decision, got {other:?}"),
+    }
+
+    // 4. onResponseBody returning sse_events with missing events array must fail safe to Pass
+    let body_res = manager
+        .on_response_body(
+            &hook_ctx,
+            200,
+            "application/json",
+            &Bytes::from_static(b"{}"),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(body_res.value, ResponseBodyAction::Pass),
+        "invalid sse_events payload must fall back to Pass"
+    );
+
+    // 5. Verify UNC rejection, uniform missing/outside error, UTF-8 boundary slicing, and tightened classifyRateLimitKind
+    let req_res = manager
+        .on_request(&hook_ctx, &make_request_input("POST", "/v1/responses", "{}"))
+        .await;
+    match req_res.value {
+        RequestHookAction::Respond {
+            status: 200,
+            body: Some(body),
+            ..
+        } => {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["uncErr"], json!("Access denied: path is outside fs_read_whitelist"));
+            assert_eq!(v["missingErr"], json!("Access denied: path is outside fs_read_whitelist"));
+            assert!(
+                !v["tailText"].as_str().unwrap().contains('\u{FFFD}'),
+                "UTF-8 boundary slicing must not produce replacement chars: {:?}",
+                v["tailText"]
+            );
+            assert_eq!(v["bareTokenKind"], json!("unknown"));
+            assert_eq!(v["paramTokenKind"], json!("tokens"));
+            assert_eq!(v["tokenRateKind"], json!("tokens"));
+        }
+        other => panic!("expected 200 Respond, got {other:?}"),
+    }
 }

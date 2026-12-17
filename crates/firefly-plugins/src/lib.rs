@@ -182,6 +182,12 @@ impl PluginManager {
 
     /// Reloads a single plugin by ID from `plugins_dir/<id>` (falling back to built-in if removed).
     pub fn reload_plugin(&self, id: &str) -> Result<()> {
+        if !manifest::is_valid_plugin_id(id) {
+            return Err(anyhow!(
+                "invalid plugin id '{id}': must match ^[a-z0-9][a-z0-9-]{{0,63}}$"
+            ));
+        }
+
         let builtin_map: HashMap<String, LoadedPlugin> = builtin_plugins()
             .into_iter()
             .map(|p| (p.manifest.id.clone(), p))
@@ -271,9 +277,7 @@ impl PluginManager {
 
     fn make_bridge_state(&self, plugin: &LoadedPlugin, ctx: &HookContextInfo) -> HookBridgeState {
         let mut deps = self.deps.clone();
-        if let Ok(cfg) = self.config.read()
-            && cfg.default_proxy_url.is_some()
-        {
+        if let Ok(cfg) = self.config.read() {
             deps.global_proxy = cfg.default_proxy_url.clone();
         }
         HookBridgeState {
@@ -414,7 +418,12 @@ fn opt_str(obj: &Map<String, Value>, k1: &str, k2: &str) -> Option<String> {
 }
 
 fn opt_u64(obj: &Map<String, Value>, k1: &str, k2: &str) -> Option<u64> {
-    obj.get(k1).or_else(|| obj.get(k2)).and_then(Value::as_u64)
+    let v = obj.get(k1).or_else(|| obj.get(k2))?;
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.round() as u64)
+    })
 }
 
 fn opt_u32(obj: &Map<String, Value>, k1: &str, k2: &str) -> Option<u32> {
@@ -435,6 +444,7 @@ impl PluginDispatcher for PluginManager {
         let mut current_query = input.query.clone();
         let mut current_headers = input.headers.clone();
         let mut current_body = input.body.clone();
+        let mut current_body_compressed = input.body_is_compressed;
         let mut current_protocol = ctx.protocol;
 
         let mut path_changed = false;
@@ -452,7 +462,7 @@ impl PluginDispatcher for PluginManager {
             }
 
             let body_text = String::from_utf8_lossy(&current_body).into_owned();
-            let body_json = if input.body_is_compressed || current_body.is_empty() {
+            let body_json = if current_body_compressed || current_body.is_empty() {
                 Value::Null
             } else {
                 serde_json::from_slice::<Value>(&current_body).unwrap_or(Value::Null)
@@ -465,7 +475,7 @@ impl PluginDispatcher for PluginManager {
                 "headers": current_headers,
                 "bodyText": body_text,
                 "bodyJson": body_json,
-                "bodyIsCompressed": input.body_is_compressed,
+                "bodyIsCompressed": current_body_compressed,
             });
 
             let mut eff_ctx = ctx.clone();
@@ -564,6 +574,7 @@ impl PluginDispatcher for PluginManager {
                             }
                             if let Some((b, _)) = parse_body_from_obj(&obj) {
                                 current_body = b;
+                                current_body_compressed = false;
                                 body_changed = true;
                             }
                             executions.push(PluginExecutionRecord {
@@ -1002,7 +1013,12 @@ impl PluginDispatcher for PluginManager {
                         }
                         "replace" => {
                             let mut chunks: Vec<Bytes> = Vec::new();
-                            if let Some(arr) = obj.get("events").and_then(Value::as_array) {
+                            if let Some(arr) = obj
+                                .get("events")
+                                .or_else(|| obj.get("sseEvents"))
+                                .or_else(|| obj.get("sse_events"))
+                                .and_then(Value::as_array)
+                            {
                                 for item in arr {
                                     match item {
                                         Value::String(raw) => chunks.push(Bytes::from(raw.clone())),
@@ -1160,23 +1176,38 @@ impl PluginDispatcher for PluginManager {
                         .unwrap_or("pass");
                     match action {
                         "sse_events" | "sseEvents" => {
-                            let events = parse_sse_events(
+                            if let Some(events) = parse_sse_events(
                                 obj.get("events")
                                     .or_else(|| obj.get("sseEvents"))
                                     .or_else(|| obj.get("sse_events")),
-                            )
-                            .unwrap_or_default();
+                            ) {
+                                executions.push(PluginExecutionRecord {
+                                    plugin_id: plugin.manifest.id.clone(),
+                                    hook: "onResponseBody".to_string(),
+                                    duration_ms: elapsed_ms(started),
+                                    action: "sse_events".to_string(),
+                                    error: None,
+                                });
+                                return HookResult {
+                                    value: ResponseBodyAction::SseEvents(events),
+                                    executions,
+                                };
+                            }
+                            tracing::warn!(
+                                plugin_id = %plugin.manifest.id,
+                                request_id = %ctx.request_id,
+                                hook = "onResponseBody",
+                                "plugin returned sse_events without valid events array; failing safe to pass"
+                            );
                             executions.push(PluginExecutionRecord {
                                 plugin_id: plugin.manifest.id.clone(),
                                 hook: "onResponseBody".to_string(),
                                 duration_ms: elapsed_ms(started),
-                                action: "sse_events".to_string(),
-                                error: None,
+                                action: "pass".to_string(),
+                                error: Some(
+                                    "invalid sse_events payload: missing events array".to_string(),
+                                ),
                             });
-                            return HookResult {
-                                value: ResponseBodyAction::SseEvents(events),
-                                executions,
-                            };
                         }
                         "replace" => {
                             if let Some((new_body, _)) = parse_body_from_obj(&obj) {

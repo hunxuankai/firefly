@@ -1,19 +1,46 @@
-//! Embedded JavaScript protocol helpers and plugin bootstrap evaluated once per QuickJS worker.
+//! Embedded JavaScript protocol helpers and plugin bootstrap evaluated once per QuickJS plugin context.
 
-/// JavaScript bootstrap evaluated once inside every freshly created QuickJS worker context.
+/// JavaScript bootstrap evaluated once inside every freshly created per-plugin QuickJS context.
 ///
-/// Attaches:
+/// Attaches non-writable, non-configurable bindings:
 /// - `globalThis.definePlugin`
-/// - `globalThis.__fireflyProtocols` (Anthropic SSE, OpenAI Responses, Gemini, Retry-After, RateLimit classifiers)
 /// - `globalThis.__fireflyLoadPlugin` (supports IIFE `globalThis.__fireflyPlugin`, CommonJS `module.exports`, and `export default`)
-/// - `globalThis.__fireflyInvokeHook` (constructs the per-invocation sandboxed `ctx` and invokes the hook)
+/// - `globalThis.__fireflyInvokeHook` (constructs the per-invocation sandboxed `ctx` with deep-frozen `protocols` helpers and invokes the hook)
 pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
 (function () {
   "use strict";
 
-  globalThis.definePlugin = function definePlugin(plugin) {
+  function definePlugin(plugin) {
     return plugin;
-  };
+  }
+
+  function deepFreeze(obj) {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) {
+      return obj;
+    }
+    if (Object.isFrozen(obj)) {
+      return obj;
+    }
+    Object.freeze(obj);
+    if (typeof obj === "function") {
+      return obj;
+    }
+    var keys = Object.getOwnPropertyNames(obj);
+    for (var i = 0; i < keys.length; i++) {
+      var val = obj[keys[i]];
+      if (val && (typeof val === "object" || typeof val === "function")) {
+        deepFreeze(val);
+      }
+    }
+    return obj;
+  }
+
+  Object.defineProperty(globalThis, "definePlugin", {
+    value: definePlugin,
+    writable: false,
+    configurable: false,
+    enumerable: true
+  });
 
   function randomId(prefix) {
     var s = Math.random().toString(36).slice(2, 14) + Math.random().toString(36).slice(2, 6);
@@ -424,9 +451,36 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
 
   function classifyRateLimitKind(payloadOrText) {
     var text = "";
+    var param = "";
     if (typeof payloadOrText === "string") {
       text = payloadOrText;
+      var trimmed = text.trim();
+      if (trimmed.charAt(0) === "{") {
+        try {
+          var parsedObj = JSON.parse(trimmed);
+          if (parsedObj && typeof parsedObj === "object") {
+            if (typeof parsedObj.param === "string") {
+              param = parsedObj.param.toLowerCase();
+            } else if (
+              parsedObj.error &&
+              typeof parsedObj.error === "object" &&
+              typeof parsedObj.error.param === "string"
+            ) {
+              param = parsedObj.error.param.toLowerCase();
+            }
+          }
+        } catch (_) {}
+      }
     } else if (payloadOrText && typeof payloadOrText === "object") {
+      if (typeof payloadOrText.param === "string") {
+        param = payloadOrText.param.toLowerCase();
+      } else if (
+        payloadOrText.error &&
+        typeof payloadOrText.error === "object" &&
+        typeof payloadOrText.error.param === "string"
+      ) {
+        param = payloadOrText.error.param.toLowerCase();
+      }
       try {
         text = JSON.stringify(payloadOrText);
       } catch (_) {
@@ -434,7 +488,7 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
       }
     }
     var lower = text.toLowerCase();
-    if (!lower) {
+    if (!lower && !param) {
       return "unknown";
     }
     if (
@@ -461,19 +515,23 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
       return "concurrency";
     }
     if (
+      param === "tokens" ||
+      lower.indexOf("token rate limit") !== -1 ||
       lower.indexOf("tokens per min") !== -1 ||
+      lower.indexOf("tokens per sec") !== -1 ||
+      lower.indexOf("tokens per day") !== -1 ||
       lower.indexOf("tokens_per") !== -1 ||
       lower.indexOf("token_limit") !== -1 ||
       lower.indexOf("input_tokens") !== -1 ||
       lower.indexOf("output_tokens") !== -1 ||
       /\btpm\b/.test(lower) ||
-      /\btpd\b/.test(lower) ||
-      lower.indexOf("token") !== -1
+      /\btpd\b/.test(lower)
     ) {
       return "tokens";
     }
     if (
       lower.indexOf("requests per min") !== -1 ||
+      lower.indexOf("requests per sec") !== -1 ||
       lower.indexOf("requests per day") !== -1 ||
       lower.indexOf("requests_per") !== -1 ||
       lower.indexOf("request_limit") !== -1 ||
@@ -488,7 +546,7 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
     return "unknown";
   }
 
-  globalThis.__fireflyProtocols = {
+  var protocols = deepFreeze({
     anthropic: {
       sse: {
         buildWebSearchEvents: buildWebSearchEvents,
@@ -508,34 +566,44 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
     },
     parseRetryAfter: parseRetryAfter,
     classifyRateLimitKind: classifyRateLimitKind
-  };
+  });
 
-  globalThis.__fireflyPlugins = Object.create(null);
+  var loadedPlugins = Object.create(null);
 
-  globalThis.__fireflyLoadPlugin = function __fireflyLoadPlugin(pluginId, source) {
+  function loadPlugin(pluginId, source) {
     delete globalThis.__fireflyPlugin;
-    var module = { exports: {} };
-    var exports = module.exports;
+    var initialExports = {};
+    var module = { exports: initialExports };
+    var exports = initialExports;
     var transformed = String(source).replace(/^\s*export\s+default\s+/m, "module.exports = ");
     var fn = new Function("module", "exports", "definePlugin", transformed);
-    var returned = fn(module, exports, globalThis.definePlugin);
-    var plugin =
-      globalThis.__fireflyPlugin ||
-      (module.exports && module.exports.default) ||
-      (module.exports && typeof module.exports === "object" && Object.keys(module.exports).length > 0
-        ? module.exports
-        : null) ||
-      (exports && exports.default) ||
-      returned;
+    var returned = fn(module, exports, definePlugin);
+    var plugin;
+    if (globalThis.__fireflyPlugin !== undefined) {
+      plugin = globalThis.__fireflyPlugin;
+    } else if (module.exports !== initialExports) {
+      plugin =
+        module.exports &&
+        typeof module.exports === "object" &&
+        module.exports.default !== undefined
+          ? module.exports.default
+          : module.exports;
+    } else if (exports && exports.default !== undefined) {
+      plugin = exports.default;
+    } else if (Object.keys(initialExports).length > 0) {
+      plugin = initialExports;
+    } else {
+      plugin = returned;
+    }
     delete globalThis.__fireflyPlugin;
-    if (!plugin || typeof plugin !== "object") {
+    if (!plugin || typeof plugin !== "object" || Array.isArray(plugin)) {
       throw new Error("Plugin '" + pluginId + "' did not export a valid plugin object");
     }
-    globalThis.__fireflyPlugins[pluginId] = plugin;
+    loadedPlugins[pluginId] = plugin;
     return true;
-  };
+  }
 
-  var HOST_CAPABILITIES = [
+  var HOST_CAPABILITIES = Object.freeze([
     "http.fetch",
     "protocols.anthropic",
     "protocols.openai",
@@ -546,16 +614,16 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
     "log",
     "metrics",
     "utils"
-  ];
+  ]);
 
-  globalThis.__fireflyInvokeHook = async function __fireflyInvokeHook(
+  async function invokeHook(
     pluginId,
     hookName,
     inputJson,
     metaJson,
     host
   ) {
-    var plugin = globalThis.__fireflyPlugins[pluginId];
+    var plugin = loadedPlugins[pluginId];
     if (!plugin || typeof plugin[hookName] !== "function") {
       return null;
     }
@@ -576,7 +644,7 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
           return JSON.parse(raw);
         }
       },
-      protocols: globalThis.__fireflyProtocols,
+      protocols: protocols,
       state: {
         report: function (patch) {
           host.stateReport(JSON.stringify(patch || {}));
@@ -615,7 +683,7 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
       },
       metrics: {
         inc: function (name, delta) {
-          host.metricsInc(String(name), typeof delta === "number" && delta >= 0 ? delta : 1);
+          host.metricsInc(String(name), Number.isFinite(delta) && delta >= 0 ? Math.floor(delta) : 1);
         }
       },
       utils: {
@@ -643,6 +711,20 @@ pub const PROTOCOLS_JS_BOOTSTRAP: &str = r#"
       return null;
     }
     return JSON.stringify(result);
-  };
+  }
+
+  Object.defineProperty(globalThis, "__fireflyLoadPlugin", {
+    value: loadPlugin,
+    writable: false,
+    configurable: false,
+    enumerable: false
+  });
+
+  Object.defineProperty(globalThis, "__fireflyInvokeHook", {
+    value: invokeHook,
+    writable: false,
+    configurable: false,
+    enumerable: false
+  });
 })();
 "#;

@@ -3,7 +3,8 @@
 //!
 //! Never spawns the `gh` CLI or any external subprocess.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -45,6 +46,75 @@ pub const MAX_CONCURRENT_UPDATE_CHECKS: usize = 4;
 
 /// Maximum raw file size downloaded during raw fallback (4 MiB).
 const MAX_RAW_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Coordinates concurrent plugin update checks across calls:
+/// - Deduplicates in-flight background checks per `plugin_id` so overlapping triggers never double-fetch.
+/// - Enforces a global concurrency cap ([`MAX_CONCURRENT_UPDATE_CHECKS`] = 4) via a shared [`Semaphore`].
+#[derive(Clone, Debug)]
+pub struct UpdateCoordinator {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl Default for UpdateCoordinator {
+    fn default() -> Self {
+        Self::new(MAX_CONCURRENT_UPDATE_CHECKS)
+    }
+}
+
+impl UpdateCoordinator {
+    /// Creates a new [`UpdateCoordinator`] with the given maximum concurrency limit.
+    pub fn new(max_concurrency: usize) -> Self {
+        Self {
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
+        }
+    }
+
+    /// Returns `true` if an update check for `plugin_id` is currently in flight.
+    pub fn is_in_flight(&self, plugin_id: &str) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(plugin_id)
+    }
+
+    /// Atomically claims `plugin_id` as in-flight if not already running.
+    fn try_claim(&self, plugin_id: &str) -> Option<InFlightGuard> {
+        let mut set = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if set.insert(plugin_id.to_string()) {
+            Some(InFlightGuard {
+                plugin_id: plugin_id.to_string(),
+                in_flight: self.in_flight.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Returns a cloned handle to the shared concurrency semaphore.
+    pub fn semaphore(&self) -> Arc<Semaphore> {
+        self.semaphore.clone()
+    }
+}
+
+struct InFlightGuard {
+    plugin_id: String,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut set = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        set.remove(&self.plugin_id);
+    }
+}
 
 /// Configuration for pure-HTTPS GitHub installation and update checks.
 #[derive(Debug, Clone)]
@@ -173,12 +243,33 @@ impl GitHubSourceSpec {
     }
 
     fn parse_url(raw_url: &str) -> Result<Self> {
+        if raw_url.contains('%')
+            || raw_url.contains('\\')
+            || raw_url.chars().any(char::is_whitespace)
+        {
+            bail!("invalid GitHub URL '{raw_url}': contains disallowed characters");
+        }
+        // Reject raw dot-segments before WHATWG URL normalization can collapse them.
+        if let Some(after_scheme) = raw_url.split("://").nth(1)
+            && let Some((_, raw_path)) = after_scheme.split_once('/')
+            && raw_path
+                .split(['/', '?', '#'])
+                .any(|seg| seg == "." || seg == "..")
+        {
+            bail!("invalid GitHub URL '{raw_url}': dot path segments are not allowed");
+        }
+
         let parsed = Url::parse(raw_url)
             .with_context(|| format!("invalid GitHub URL '{raw_url}'"))?;
         if parsed.scheme() != "https" {
             bail!(
                 "GitHub URL must use HTTPS scheme, got '{}'",
                 parsed.scheme()
+            );
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!(
+                "invalid GitHub URL '{raw_url}': query parameters and fragments are not allowed"
             );
         }
         let host = parsed.host_str().unwrap_or("");
@@ -269,6 +360,10 @@ fn validate_github_ident(ident: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_safe_segment_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
 fn normalize_and_validate_subdir(raw: &str) -> Result<String> {
     if raw.is_empty() {
         bail!("GitHub subdir must not be empty");
@@ -276,7 +371,14 @@ fn normalize_and_validate_subdir(raw: &str) -> Result<String> {
     if raw.starts_with('/') || raw.starts_with('\\') {
         bail!("invalid GitHub subdir '{raw}': must not start with '/' or '\\'");
     }
-    if raw.contains('\\') || raw.contains(':') || raw.contains('\0') {
+    if raw.contains('%')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.contains('\0')
+        || raw.chars().any(char::is_whitespace)
+    {
         bail!("invalid GitHub subdir '{raw}': contains disallowed characters");
     }
 
@@ -293,6 +395,11 @@ fn normalize_and_validate_subdir(raw: &str) -> Result<String> {
         if seg == ".." {
             bail!("invalid GitHub subdir '{raw}': parent traversal '..' is not allowed");
         }
+        if !seg.bytes().all(is_safe_segment_byte) {
+            bail!(
+                "invalid GitHub subdir '{raw}': segment '{seg}' must match ^[A-Za-z0-9._-]+$"
+            );
+        }
         clean_parts.push(seg);
     }
 
@@ -304,24 +411,80 @@ fn validate_ref_segment(raw: &str) -> Result<String> {
         || raw == "."
         || raw == ".."
         || raw.contains("..")
-        || raw.contains('/')
-        || raw.contains('\\')
+        || raw.contains('%')
         || raw.contains('?')
         || raw.contains('#')
+        || raw.contains('/')
+        || raw.contains('\\')
         || raw.contains('\0')
         || raw.chars().any(char::is_whitespace)
+        || !raw.bytes().all(is_safe_segment_byte)
     {
-        bail!("invalid GitHub tag/ref '{raw}'");
+        bail!("invalid GitHub tag/ref '{raw}': must match ^[A-Za-z0-9._-]+$");
     }
     Ok(raw.to_string())
 }
 
+fn build_url_with_segments(base_url: &str, segments: &[&str]) -> Result<Url> {
+    let mut url = Url::parse(base_url.trim())
+        .with_context(|| format!("invalid GitHub base URL '{base_url}'"))?;
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|()| anyhow!("GitHub base URL '{base_url}' cannot be a base"))?;
+        path.pop_if_empty();
+        for seg in segments {
+            path.push(seg);
+        }
+    }
+    Ok(url)
+}
+
+fn build_raw_file_url(
+    raw_base_url: &str,
+    spec: &GitHubSourceSpec,
+    git_ref: &str,
+    file_segments: &[&str],
+) -> Result<Url> {
+    let mut segments: Vec<&str> = vec![spec.owner.as_str(), spec.repo_name.as_str(), git_ref];
+    if let Some(sub) = spec.subdir.as_deref() {
+        segments.extend(sub.split('/'));
+    }
+    segments.extend_from_slice(file_segments);
+    build_url_with_segments(raw_base_url, &segments)
+}
+
 /// Builds a pure-HTTPS `reqwest::Client` configured for GitHub requests.
+///
+/// Enforces a custom redirect policy that caps redirects at 5, allows only `http`/`https`,
+/// and refuses any HTTPS -> HTTP scheme downgrade.
 pub fn build_github_client(gh_cfg: &GitHubConfig, timeout: Duration) -> Result<reqwest::Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 5 {
+            return attempt.error("too many redirects");
+        }
+        let target_scheme = attempt.url().scheme();
+        if !target_scheme.eq_ignore_ascii_case("https")
+            && !target_scheme.eq_ignore_ascii_case("http")
+        {
+            let msg = format!("unsupported redirect scheme '{target_scheme}'");
+            return attempt.error(msg);
+        }
+        let downgraded_from_https = attempt
+            .previous()
+            .iter()
+            .any(|prev| prev.scheme().eq_ignore_ascii_case("https"))
+            && !target_scheme.eq_ignore_ascii_case("https");
+        if downgraded_from_https {
+            return attempt.error("refusing HTTPS to HTTP redirect downgrade");
+        }
+        attempt.follow()
+    });
+
     let mut builder = reqwest::Client::builder()
         .user_agent(GITHUB_USER_AGENT)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(5));
+        .redirect(redirect_policy);
 
     if let Some(proxy_url) = gh_cfg
         .proxy_url
@@ -350,6 +513,8 @@ struct GitHubReleaseResponse {
 struct GitHubReleaseAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default, rename = "url")]
+    api_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -413,13 +578,25 @@ async fn try_fetch_release_zip(
     spec: &GitHubSourceSpec,
     host_version: &str,
 ) -> Result<Option<ExtractedPluginPackage>> {
-    let api_base = gh_cfg.api_base_url.trim_end_matches('/');
     let release_url = match &spec.tag {
-        Some(tag) => format!("{api_base}/repos/{}/releases/tags/{tag}", spec.repo),
-        None => format!("{api_base}/repos/{}/releases/latest", spec.repo),
+        Some(tag) => build_url_with_segments(
+            &gh_cfg.api_base_url,
+            &[
+                "repos",
+                &spec.owner,
+                &spec.repo_name,
+                "releases",
+                "tags",
+                tag,
+            ],
+        )?,
+        None => build_url_with_segments(
+            &gh_cfg.api_base_url,
+            &["repos", &spec.owner, &spec.repo_name, "releases", "latest"],
+        )?,
     };
 
-    let resp = send_github_request(client, &release_url, gh_cfg, true).await?;
+    let resp = send_github_request(client, release_url.as_str(), gh_cfg, true).await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -439,13 +616,48 @@ async fn try_fetch_release_zip(
         return Ok(None);
     };
 
-    validate_download_url(&asset.browser_download_url, gh_cfg)?;
+    let has_token = gh_cfg
+        .token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
 
-    let attach_auth = is_same_origin(&asset.browser_download_url, &gh_cfg.api_base_url)
-        || is_same_origin(&asset.browser_download_url, &gh_cfg.raw_base_url);
-    let dl_resp = send_download_request(client, &asset.browser_download_url, gh_cfg, attach_auth)
-        .await
-        .with_context(|| format!("failed to download release asset '{}'", asset.name))?;
+    // For GitHub private repositories, `browser_download_url` lives on `github.com` (different
+    // origin from `api.github.com`) and requires web cookies; use the asset's REST API `url`
+    // with `Accept: application/octet-stream` and `Authorization: Bearer` instead.
+    let use_asset_api_url = has_token
+        && !is_same_origin(&asset.browser_download_url, &gh_cfg.api_base_url)
+        && asset
+            .api_url
+            .as_deref()
+            .is_some_and(|u| is_same_origin(u, &gh_cfg.api_base_url));
+
+    let (download_url, accept_octet_stream, attach_auth) = if use_asset_api_url {
+        (
+            asset
+                .api_url
+                .as_deref()
+                .expect("checked api_url is Some above"),
+            true,
+            true,
+        )
+    } else {
+        let same_origin = is_same_origin(&asset.browser_download_url, &gh_cfg.api_base_url)
+            || is_same_origin(&asset.browser_download_url, &gh_cfg.raw_base_url);
+        (asset.browser_download_url.as_str(), false, same_origin)
+    };
+
+    validate_download_url(download_url, gh_cfg)?;
+
+    let dl_resp = send_download_request(
+        client,
+        download_url,
+        gh_cfg,
+        attach_auth,
+        accept_octet_stream,
+    )
+    .await
+    .with_context(|| format!("failed to download release asset '{}'", asset.name))?;
 
     if !dl_resp.status().is_success() {
         bail!(
@@ -516,53 +728,77 @@ async fn try_fetch_raw_plugin(
     host_version: &str,
 ) -> Result<ExtractedPluginPackage> {
     let refs = resolve_candidate_refs(client, gh_cfg, spec).await;
-    let raw_base = gh_cfg.raw_base_url.trim_end_matches('/');
 
     let mut last_err: Option<anyhow::Error> = None;
 
     for git_ref in refs {
-        let base_prefix = match &spec.subdir {
-            Some(sub) => format!("{raw_base}/{}/{git_ref}/{sub}", spec.repo),
-            None => format!("{raw_base}/{}/{git_ref}", spec.repo),
-        };
-
-        let manifest_url = format!("{base_prefix}/manifest.json");
-        let manifest_bytes = match fetch_optional_raw_bytes(client, &manifest_url, gh_cfg).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                last_err = Some(anyhow!("manifest.json not found at {manifest_url}"));
-                continue;
-            }
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
+        let manifest_url = build_raw_file_url(
+            &gh_cfg.raw_base_url,
+            spec,
+            &git_ref,
+            &["manifest.json"],
+        )?;
+        let manifest_bytes =
+            match fetch_optional_raw_bytes(client, manifest_url.as_str(), gh_cfg).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    last_err = Some(anyhow!("manifest.json not found at {manifest_url}"));
+                    continue;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
 
         let manifest: PluginManifest = serde_json::from_slice(&manifest_bytes)
             .with_context(|| format!("failed to parse manifest.json from {manifest_url}"))?;
         manifest.validate(host_version)?;
 
-        let dist_js_url = format!("{base_prefix}/dist/index.js");
-        let root_js_url = format!("{base_prefix}/index.js");
-        let code_bytes = match fetch_optional_raw_bytes(client, &dist_js_url, gh_cfg).await? {
-            Some(bytes) => bytes,
-            None => fetch_optional_raw_bytes(client, &root_js_url, gh_cfg)
-                .await?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "neither dist/index.js nor index.js found under {base_prefix}"
-                    )
-                })?,
-        };
-        let code = String::from_utf8(code_bytes)
-            .with_context(|| format!("plugin JS entry under {base_prefix} is not valid UTF-8"))?;
+        let dist_js_url = build_raw_file_url(
+            &gh_cfg.raw_base_url,
+            spec,
+            &git_ref,
+            &["dist", "index.js"],
+        )?;
+        let root_js_url = build_raw_file_url(
+            &gh_cfg.raw_base_url,
+            spec,
+            &git_ref,
+            &["index.js"],
+        )?;
+        let code_bytes =
+            match fetch_optional_raw_bytes(client, dist_js_url.as_str(), gh_cfg).await? {
+                Some(bytes) => bytes,
+                None => fetch_optional_raw_bytes(client, root_js_url.as_str(), gh_cfg)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "neither dist/index.js nor index.js found for '{}' at ref '{git_ref}'",
+                            spec.repo
+                        )
+                    })?,
+            };
+        let code = String::from_utf8(code_bytes).with_context(|| {
+            format!(
+                "plugin JS entry for '{}' at ref '{git_ref}' is not valid UTF-8",
+                spec.repo
+            )
+        })?;
         if code.trim().is_empty() {
-            bail!("plugin JS entry under {base_prefix} is empty");
+            bail!(
+                "plugin JS entry for '{}' at ref '{git_ref}' is empty",
+                spec.repo
+            );
         }
 
-        let readme_url = format!("{base_prefix}/README.md");
-        let readme = match fetch_optional_raw_bytes(client, &readme_url, gh_cfg).await {
+        let readme_url = build_raw_file_url(
+            &gh_cfg.raw_base_url,
+            spec,
+            &git_ref,
+            &["README.md"],
+        )?;
+        let readme = match fetch_optional_raw_bytes(client, readme_url.as_str(), gh_cfg).await {
             Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
             _ => None,
         };
@@ -594,9 +830,10 @@ async fn resolve_candidate_refs(
     let mut refs = Vec::new();
 
     // Best-effort lookup of repo default_branch from GitHub API.
-    let api_base = gh_cfg.api_base_url.trim_end_matches('/');
-    let repo_url = format!("{api_base}/repos/{}", spec.repo);
-    if let Ok(resp) = send_github_request(client, &repo_url, gh_cfg, true).await
+    if let Ok(repo_url) = build_url_with_segments(
+        &gh_cfg.api_base_url,
+        &["repos", &spec.owner, &spec.repo_name],
+    ) && let Ok(resp) = send_github_request(client, repo_url.as_str(), gh_cfg, true).await
         && resp.status().is_success()
         && let Ok(bytes) = read_response_bytes_bounded(resp, MAX_RAW_FILE_BYTES).await
         && let Ok(info) = serde_json::from_slice::<GitHubRepoInfo>(&bytes)
@@ -671,8 +908,12 @@ async fn send_download_request(
     url: &str,
     gh_cfg: &GitHubConfig,
     attach_auth: bool,
+    accept_octet_stream: bool,
 ) -> Result<reqwest::Response> {
     let mut req = client.get(url);
+    if accept_octet_stream {
+        req = req.header(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+    }
     if attach_auth
         && let Some(token) = gh_cfg
             .token
@@ -750,7 +991,8 @@ pub struct PluginUpdateStatus {
 /// Checks all GitHub-backed plugins for updates asynchronously (awaited directly by tests/CLI).
 ///
 /// - Uses SQLite `update_cache` debounce (`cache_ttl_secs`, default 10 minutes) when `!force`.
-/// - Runs uncached/forced checks concurrently via a `Semaphore(4)` with per-source `request_timeout`.
+/// - Runs uncached/forced checks concurrently via the shared `coordinator` semaphore (`Semaphore(4)`)
+///   with per-source `request_timeout`.
 /// - Persists results to SQLite and emits [`LiveEvent::PluginUpdateCheck`] for each completed check.
 pub async fn check_updates_async(
     plugins: Vec<LoadedPlugin>,
@@ -758,9 +1000,10 @@ pub async fn check_updates_async(
     live: LiveStateManager,
     gh_cfg: GitHubConfig,
     force: bool,
+    coordinator: &UpdateCoordinator,
 ) -> Vec<PluginUpdateStatus> {
     let mut results = Vec::new();
-    let mut to_check = Vec::new();
+    let mut to_check: Vec<(LoadedPlugin, Option<InFlightGuard>)> = Vec::new();
 
     for plugin in plugins {
         let Some(repo) = &plugin.manifest.repository else {
@@ -783,11 +1026,19 @@ pub async fn check_updates_async(
             continue;
         }
 
-        to_check.push(plugin);
+        let guard = coordinator.try_claim(&plugin.manifest.id);
+        to_check.push((plugin, guard));
     }
 
     if !to_check.is_empty() {
-        let fetched = run_concurrent_update_checks(to_check, db, live, gh_cfg).await;
+        let fetched = run_concurrent_update_checks(
+            to_check,
+            db,
+            live,
+            gh_cfg,
+            coordinator.semaphore(),
+        )
+        .await;
         results.extend(fetched);
     }
 
@@ -797,19 +1048,20 @@ pub async fn check_updates_async(
 
 /// Non-blocking update check entry point for UI page loads.
 ///
-/// Immediately returns a snapshot built from SQLite `update_cache` (marking stale or uncached
-/// entries with `checking = true`) and spawns a background Tokio task to refresh stale entries
-/// with bounded concurrency (`Semaphore(4)`), emitting [`LiveEvent::PluginUpdateCheck`] as each
-/// plugin check completes.
+/// Immediately returns a snapshot built from SQLite `update_cache` (marking stale, uncached, or
+/// already in-flight entries with `checking = true`) and spawns a background Tokio task to refresh
+/// newly claimed stale entries with bounded global concurrency (`Semaphore(4)`), emitting
+/// [`LiveEvent::PluginUpdateCheck`] as each plugin check completes.
 pub fn spawn_background_update_check(
     plugins: Vec<LoadedPlugin>,
     db: Database,
     live: LiveStateManager,
     gh_cfg: GitHubConfig,
     force: bool,
+    coordinator: &UpdateCoordinator,
 ) -> Vec<PluginUpdateStatus> {
     let mut snapshot = Vec::new();
-    let mut to_check = Vec::new();
+    let mut to_check: Vec<(LoadedPlugin, Option<InFlightGuard>)> = Vec::new();
 
     for plugin in plugins {
         let Some(repo) = &plugin.manifest.repository else {
@@ -820,6 +1072,13 @@ pub fn spawn_background_update_check(
         }
 
         let cached_opt = db.get_update_cache(&plugin.manifest.id).ok().flatten();
+
+        // If a check for this plugin is already in flight, report `checking = true` and skip spawning a duplicate.
+        if coordinator.is_in_flight(&plugin.manifest.id) {
+            snapshot.push(snapshot_checking_status(&plugin, cached_opt));
+            continue;
+        }
+
         if !force
             && let Some(ref cached) = cached_opt
             && is_cache_fresh(&cached.checked_at, gh_cfg.cache_ttl_secs)
@@ -833,48 +1092,56 @@ pub fn spawn_background_update_check(
             continue;
         }
 
-        match cached_opt {
-            Some(cached) => {
-                snapshot.push(status_from_cache(
-                    &plugin.manifest.id,
-                    &plugin.manifest.version,
-                    cached,
-                    true,
-                ));
-            }
-            None => {
-                snapshot.push(PluginUpdateStatus {
-                    plugin_id: plugin.manifest.id.clone(),
-                    current_version: plugin.manifest.version.clone(),
-                    latest_version: None,
-                    has_update: false,
-                    download_url: None,
-                    checked_at: None,
-                    from_cache: false,
-                    checking: true,
-                    error: None,
-                });
-            }
+        // Atomically claim the plugin; if another thread claimed it concurrently, skip scheduling.
+        snapshot.push(snapshot_checking_status(&plugin, cached_opt));
+        if let Some(guard) = coordinator.try_claim(&plugin.manifest.id) {
+            to_check.push((plugin, Some(guard)));
         }
-        to_check.push(plugin);
     }
 
     snapshot.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
 
     if !to_check.is_empty() {
+        let semaphore = coordinator.semaphore();
         tokio::spawn(async move {
-            let _ = run_concurrent_update_checks(to_check, db, live, gh_cfg).await;
+            let _ = run_concurrent_update_checks(to_check, db, live, gh_cfg, semaphore).await;
         });
     }
 
     snapshot
 }
 
+fn snapshot_checking_status(
+    plugin: &LoadedPlugin,
+    cached_opt: Option<UpdateCacheRow>,
+) -> PluginUpdateStatus {
+    match cached_opt {
+        Some(cached) => status_from_cache(
+            &plugin.manifest.id,
+            &plugin.manifest.version,
+            cached,
+            true,
+        ),
+        None => PluginUpdateStatus {
+            plugin_id: plugin.manifest.id.clone(),
+            current_version: plugin.manifest.version.clone(),
+            latest_version: None,
+            has_update: false,
+            download_url: None,
+            checked_at: None,
+            from_cache: false,
+            checking: true,
+            error: None,
+        },
+    }
+}
+
 async fn run_concurrent_update_checks(
-    plugins: Vec<LoadedPlugin>,
+    plugins: Vec<(LoadedPlugin, Option<InFlightGuard>)>,
     db: Database,
     live: LiveStateManager,
     gh_cfg: GitHubConfig,
+    semaphore: Arc<Semaphore>,
 ) -> Vec<PluginUpdateStatus> {
     let client = match build_github_client(&gh_cfg, gh_cfg.request_timeout) {
         Ok(c) => Arc::new(c),
@@ -882,7 +1149,7 @@ async fn run_concurrent_update_checks(
             let err_msg = err.to_string();
             return plugins
                 .into_iter()
-                .map(|p| {
+                .map(|(p, _guard)| {
                     let now = now_utc_timestamp();
                     let row = UpdateCacheRow {
                         plugin_id: p.manifest.id.clone(),
@@ -914,11 +1181,10 @@ async fn run_concurrent_update_checks(
         }
     };
 
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UPDATE_CHECKS));
     let gh_cfg = Arc::new(gh_cfg);
     let mut handles = Vec::with_capacity(plugins.len());
 
-    for plugin in plugins {
+    for (plugin, guard) in plugins {
         let sem = semaphore.clone();
         let client = client.clone();
         let db = db.clone();
@@ -926,6 +1192,7 @@ async fn run_concurrent_update_checks(
         let gh_cfg = gh_cfg.clone();
 
         handles.push(tokio::spawn(async move {
+            let _guard = guard;
             let _permit = sem.acquire_owned().await;
             check_single_plugin(&plugin, &client, &gh_cfg, &db, &live).await
         }));
@@ -1041,10 +1308,12 @@ async fn fetch_remote_release_version(
     gh_cfg: &GitHubConfig,
     spec: &GitHubSourceSpec,
 ) -> Result<(String, Option<String>)> {
-    let api_base = gh_cfg.api_base_url.trim_end_matches('/');
-    let url = format!("{api_base}/repos/{}/releases/latest", spec.repo);
+    let url = build_url_with_segments(
+        &gh_cfg.api_base_url,
+        &["repos", &spec.owner, &spec.repo_name, "releases", "latest"],
+    )?;
 
-    let resp = send_github_request(client, &url, gh_cfg, true).await?;
+    let resp = send_github_request(client, url.as_str(), gh_cfg, true).await?;
     if !resp.status().is_success() {
         bail!("GitHub latest release check returned HTTP {}", resp.status());
     }
@@ -1068,28 +1337,31 @@ async fn fetch_remote_manifest_version(
     gh_cfg: &GitHubConfig,
     spec: &GitHubSourceSpec,
 ) -> Result<(String, String)> {
-    let raw_base = gh_cfg.raw_base_url.trim_end_matches('/');
+    let refs = resolve_candidate_refs(client, gh_cfg, spec).await;
     let mut last_err: Option<anyhow::Error> = None;
 
-    for git_ref in ["main", "master"] {
-        let url = match &spec.subdir {
-            Some(sub) => format!("{raw_base}/{}/{git_ref}/{sub}/manifest.json", spec.repo),
-            None => format!("{raw_base}/{}/{git_ref}/manifest.json", spec.repo),
-        };
-        match fetch_optional_raw_bytes(client, &url, gh_cfg).await {
+    for git_ref in refs {
+        let url = build_raw_file_url(
+            &gh_cfg.raw_base_url,
+            spec,
+            &git_ref,
+            &["manifest.json"],
+        )?;
+        let url_str = url.as_str();
+        match fetch_optional_raw_bytes(client, url_str, gh_cfg).await {
             Ok(Some(bytes)) => {
                 let manifest: PluginManifest = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("failed to parse remote manifest at {url}"))?;
+                    .with_context(|| format!("failed to parse remote manifest at {url_str}"))?;
                 let ver = normalize_version_tag(&manifest.version).ok_or_else(|| {
                     anyhow!(
                         "remote manifest version '{}' is not valid SemVer",
                         manifest.version
                     )
                 })?;
-                return Ok((ver, url));
+                return Ok((ver, url.to_string()));
             }
             Ok(None) => {
-                last_err = Some(anyhow!("remote manifest.json not found at {url}"));
+                last_err = Some(anyhow!("remote manifest.json not found at {url_str}"));
             }
             Err(err) => {
                 last_err = Some(err);
@@ -1208,7 +1480,46 @@ mod tests {
         assert!(GitHubSourceSpec::parse("../evil/repo").is_err());
         assert!(GitHubSourceSpec::parse("owner/repo/../secret").is_err());
         assert!(GitHubSourceSpec::parse("owner/repo:/etc/passwd").is_err());
+        assert!(GitHubSourceSpec::parse("owner/repo/%2e%2e/evil").is_err());
+        assert!(GitHubSourceSpec::parse("owner/repo/sub?x=1").is_err());
+        assert!(GitHubSourceSpec::parse("owner/repo/sub#frag").is_err());
+        assert!(GitHubSourceSpec::parse("owner/repo/sub dir").is_err());
         assert!(GitHubSourceSpec::parse("http://github.com/owner/repo").is_err());
         assert!(GitHubSourceSpec::parse("https://evil.example.com/owner/repo").is_err());
+        assert!(
+            GitHubSourceSpec::parse("https://github.com/owner/repo/tree/main/%2e%2e/evil").is_err()
+        );
+        assert!(
+            GitHubSourceSpec::parse("https://github.com/owner/repo/tree/main/sub?x=1").is_err()
+        );
+        assert!(
+            GitHubSourceSpec::parse("https://github.com/owner/repo/releases/tag/v1%2f..").is_err()
+        );
+    }
+
+    #[test]
+    fn builds_github_urls_with_path_segments() {
+        let spec = GitHubSourceSpec::parse("acme/plugins-repo/plugins/foo").unwrap();
+        let api_url = build_url_with_segments(
+            "https://api.github.com/",
+            &["repos", &spec.owner, &spec.repo_name, "releases", "latest"],
+        )
+        .unwrap();
+        assert_eq!(
+            api_url.as_str(),
+            "https://api.github.com/repos/acme/plugins-repo/releases/latest"
+        );
+
+        let raw_url = build_raw_file_url(
+            "http://127.0.0.1:8080/raw",
+            &spec,
+            "develop",
+            &["dist", "index.js"],
+        )
+        .unwrap();
+        assert_eq!(
+            raw_url.as_str(),
+            "http://127.0.0.1:8080/raw/acme/plugins-repo/develop/plugins/foo/dist/index.js"
+        );
     }
 }

@@ -20,6 +20,9 @@ use crate::manifest::{LoadedPlugin, PluginManifest, PluginRepository, is_valid_p
 /// Maximum total uncompressed bytes allowed when inspecting a plugin ZIP package (10 MiB).
 pub const MAX_UNCOMPRESSED_ZIP_BYTES: u64 = 10 * 1024 * 1024;
 
+/// Maximum number of entries allowed inside a plugin ZIP package (zip-bomb protection).
+pub const MAX_ZIP_ENTRIES: usize = 128;
+
 /// Maximum number of historical version backups retained per plugin.
 pub const MAX_PLUGIN_BACKUPS: usize = 5;
 
@@ -197,6 +200,13 @@ pub fn inspect_zip_package(
 
     let cursor = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(cursor).context("failed to open plugin zip archive")?;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        bail!(
+            "plugin zip archive contains too many entries ({} > {MAX_ZIP_ENTRIES})",
+            archive.len()
+        );
+    }
 
     let mut raw_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_uncompressed: u64 = 0;

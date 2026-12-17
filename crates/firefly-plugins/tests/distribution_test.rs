@@ -20,9 +20,9 @@ use firefly_core::protocol::Protocol;
 use firefly_core::proxy::SiteClientPool;
 use firefly_plugins::PluginManager;
 use firefly_plugins::bridge::BridgeDeps;
-use firefly_plugins::github::GitHubConfig;
+use firefly_plugins::github::{GitHubConfig, GitHubSourceSpec};
 use firefly_plugins::manifest::{LoadedPlugin, PluginManifest, PluginRepository, PluginSource};
-use firefly_plugins::package::{inspect_zip_package, pack_plugin_to_zip};
+use firefly_plugins::package::{MAX_ZIP_ENTRIES, inspect_zip_package, pack_plugin_to_zip};
 use firefly_plugins::runtime::{PoolConfig, QuickJsPool};
 use serde_json::json;
 use tempfile::TempDir;
@@ -229,7 +229,7 @@ async fn zip_export_tamper_rejection_zipslip_and_clean_import() {
     // 1b. Tamper 1 byte inside `index.js` while keeping `checksums.json` intact -> rejected.
     let tampered = tamper_zip_entry(&exported_a, "index.js");
     let err = manager
-        .install_from_zip(&tampered)
+        .install_from_zip(&tampered, false)
         .await
         .expect_err("tampered ZIP must be rejected");
     let err_msg = format!("{err:#}");
@@ -263,7 +263,7 @@ async fn zip_export_tamper_rejection_zipslip_and_clean_import() {
     let custom_plugin = make_version_header_plugin("hello-zip", "1.0.0", None);
     let valid_zip = pack_plugin_to_zip(&custom_plugin).expect("pack hello-zip");
     let installed = manager
-        .install_from_zip(&valid_zip)
+        .install_from_zip(&valid_zip, false)
         .await
         .expect("install hello-zip from ZIP");
     assert_eq!(installed.manifest.id, "hello-zip");
@@ -293,7 +293,7 @@ export default {
         ("nested-zip-1.0.0/index.js", nested_code),
     ]);
     let nested_installed = manager
-        .install_from_zip(&nested_zip)
+        .install_from_zip(&nested_zip, false)
         .await
         .expect("install nested-zip");
     assert_eq!(nested_installed.manifest.id, "nested-zip");
@@ -454,7 +454,7 @@ async fn pure_https_github_install_release_zip_and_raw_subdir_fallback() {
 
     // 2a. Strategy 1: Releases ZIP install
     let installed_demo = manager
-        .install_from_github("acme/demo-plugin")
+        .install_from_github("acme/demo-plugin", false)
         .await
         .expect("install acme/demo-plugin via Releases ZIP");
     assert_eq!(installed_demo.manifest.id, "demo-plugin");
@@ -467,7 +467,7 @@ async fn pure_https_github_install_release_zip_and_raw_subdir_fallback() {
 
     // 2b. Strategy 2: Monorepo raw subdir fallback install
     let installed_sub = manager
-        .install_from_github("acme/plugins-repo/plugins/sub-plug")
+        .install_from_github("acme/plugins-repo/plugins/sub-plug", false)
         .await
         .expect("install acme/plugins-repo/plugins/sub-plug via raw fallback");
     assert_eq!(installed_sub.manifest.id, "sub-plug");
@@ -502,7 +502,7 @@ async fn async_update_checker_debounce_cache_semver_and_live_event() {
 
     // Install demo-plugin@1.0.0 locally from ZIP (with GitHub repository metadata).
     manager
-        .install_from_zip(&zip_v10)
+        .install_from_zip(&zip_v10, false)
         .await
         .expect("install demo-plugin@1.0.0");
 
@@ -637,7 +637,7 @@ async fn atomic_update_and_rollback_with_live_hot_reload() {
 
     // 1. Install v1.0.0 and verify live QuickJS execution.
     manager
-        .install_from_zip(&zip_v10)
+        .install_from_zip(&zip_v10, false)
         .await
         .expect("install v1.0.0");
     assert_eq!(
@@ -690,4 +690,311 @@ async fn atomic_update_and_rollback_with_live_hot_reload() {
         Some("1.0.0"),
         "rolled-back 1.0.0 must hot-reload immediately in QuickJS"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Collision Protection (Built-in & Existing) and ZIP Entry Cap
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn install_from_zip_rejects_builtin_collision_and_zip_entry_bomb() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (manager, _db, _live) = setup_manager(&tmp, GitHubConfig::default()).await;
+
+    // 5a. Attempt to install a ZIP with id "auto-retry" with overwrite=false -> must fail.
+    let spoofed_builtin = make_version_header_plugin("auto-retry", "9.9.9", None);
+    let spoofed_zip = pack_plugin_to_zip(&spoofed_builtin).expect("pack spoofed auto-retry");
+    let err = manager
+        .install_from_zip(&spoofed_zip, false)
+        .await
+        .expect_err("install_from_zip(..., false) must reject built-in collision");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("already installed") && msg.contains("auto-retry"),
+        "expected collision error mentioning auto-retry, got: {msg}"
+    );
+    // Built-in auto-retry must remain untouched.
+    assert_eq!(
+        manager
+            .get_plugin("auto-retry")
+            .expect("built-in auto-retry still loaded")
+            .source,
+        PluginSource::BuiltIn
+    );
+
+    // 5b. With overwrite=true, overriding is explicitly permitted.
+    let overridden = manager
+        .install_from_zip(&spoofed_zip, true)
+        .await
+        .expect("install_from_zip(..., true) allows explicit overwrite");
+    assert_eq!(overridden.manifest.version, "9.9.9");
+    assert!(overridden.builtin_override);
+
+    // 5c. ZIP with more than MAX_ZIP_ENTRIES entries is rejected before extraction.
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for i in 0..=MAX_ZIP_ENTRIES {
+            writer
+                .start_file(format!("empty-{i}.txt"), opts)
+                .expect("start entry");
+        }
+        writer.finish().expect("finish zip");
+    }
+    let bomb_err = inspect_zip_package(&cursor.into_inner(), "0.1.0")
+        .expect_err("ZIP with > MAX_ZIP_ENTRIES must be rejected");
+    assert!(
+        format!("{bomb_err:#}").contains("too many entries"),
+        "unexpected error: {bomb_err:#}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Strict URL-Safe GitHub Spec Parsing (Encoded Traversal & Query)
+// ---------------------------------------------------------------------------
+#[test]
+fn github_source_spec_rejects_percent_encoded_traversal_and_query_injection() {
+    let encoded_traversal = GitHubSourceSpec::parse("owner/repo/%2e%2e/evil")
+        .expect_err("percent-encoded '..' in subdir must be rejected");
+    assert!(
+        format!("{encoded_traversal:#}").contains("disallowed"),
+        "unexpected error: {encoded_traversal:#}"
+    );
+
+    let query_injection = GitHubSourceSpec::parse("owner/repo/sub?x=1")
+        .expect_err("query string in subdir must be rejected");
+    assert!(
+        format!("{query_injection:#}").contains("disallowed"),
+        "unexpected error: {query_injection:#}"
+    );
+
+    assert!(
+        GitHubSourceSpec::parse("owner/repo/sub#anchor").is_err(),
+        "fragment in subdir must be rejected"
+    );
+    assert!(
+        GitHubSourceSpec::parse("https://github.com/owner/repo/tree/main/%2e%2e/evil").is_err(),
+        "percent-encoded traversal in tree URL must be rejected"
+    );
+    assert!(
+        GitHubSourceSpec::parse("https://github.com/owner/repo/tree/main/sub?x=1").is_err(),
+        "query string in tree URL must be rejected"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Preserve `.source.json` Repository Across Reload & Non-Main Branch Updates
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn github_plugin_without_manifest_repository_preserves_source_json_on_reload() {
+    // Plugin manifest intentionally has `repository: None`.
+    let plugin_v10 = make_version_header_plugin("no-repo-plug", "1.0.0", None);
+    let manifest_v10 =
+        serde_json::to_vec_pretty(&plugin_v10.manifest).expect("serialize v1.0.0 manifest");
+    let code_v10 = plugin_v10.code.as_bytes().to_vec();
+
+    let plugin_v13 = make_version_header_plugin("no-repo-plug", "1.3.0", None);
+    let manifest_v13 =
+        serde_json::to_vec_pretty(&plugin_v13.manifest).expect("serialize v1.3.0 manifest");
+
+    let remote_manifest = Arc::new(RwLock::new(manifest_v10));
+    let remote_code = Arc::new(RwLock::new(code_v10));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}");
+
+    let app = Router::new()
+        .route(
+            "/api/repos/acme/no-repo-plug/releases/latest",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
+        // Non-main/master default branch to also verify resolve_candidate_refs in update checks!
+        .route(
+            "/api/repos/acme/no-repo-plug",
+            get(|| async { Json(json!({ "default_branch": "develop" })) }),
+        )
+        .route(
+            "/raw/acme/no-repo-plug/develop/manifest.json",
+            get({
+                let remote_manifest = remote_manifest.clone();
+                move || async move {
+                    let bytes = remote_manifest.read().unwrap().clone();
+                    (StatusCode::OK, bytes)
+                }
+            }),
+        )
+        .route(
+            "/raw/acme/no-repo-plug/develop/index.js",
+            get({
+                let remote_code = remote_code.clone();
+                move || async move {
+                    let bytes = remote_code.read().unwrap().clone();
+                    (StatusCode::OK, bytes)
+                }
+            }),
+        );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (manager, _db, _live) = setup_manager(&tmp, mock_github_config(&base_url)).await;
+
+    let installed = manager
+        .install_from_github("acme/no-repo-plug", false)
+        .await
+        .expect("install plugin without manifest.repository");
+    assert_eq!(installed.manifest.id, "no-repo-plug");
+    assert_eq!(installed.source, PluginSource::GitHub);
+    assert_eq!(
+        installed
+            .manifest
+            .repository
+            .as_ref()
+            .map(|r| r.repo.as_str()),
+        Some("acme/no-repo-plug"),
+        "repository from .source.json must be populated on load"
+    );
+
+    // Reload all from disk and verify repository metadata survives restart/reload.
+    manager.reload_all().expect("reload_all");
+    let reloaded = manager
+        .get_plugin("no-repo-plug")
+        .expect("plugin present after reload_all");
+    assert_eq!(
+        reloaded
+            .manifest
+            .repository
+            .as_ref()
+            .map(|r| r.repo.as_str()),
+        Some("acme/no-repo-plug"),
+        "repository from .source.json must survive reload_all"
+    );
+
+    // Bump remote manifest on `develop` branch to 1.3.0 and confirm check_updates detects it.
+    *remote_manifest.write().unwrap() = manifest_v13;
+    let statuses = manager.check_updates(true).await;
+    let status = statuses
+        .iter()
+        .find(|s| s.plugin_id == "no-repo-plug")
+        .expect("no-repo-plug must be included in check_updates");
+    assert_eq!(status.current_version, "1.0.0");
+    assert_eq!(status.latest_version.as_deref(), Some("1.3.0"));
+    assert!(status.has_update);
+    assert!(status.error.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Rapid Repeated `trigger_background_update_check` Deduplicates In-Flight Checks
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn rapid_background_update_check_deduplicates_in_flight_requests() {
+    let demo_repo = PluginRepository {
+        repo_type: "github".to_string(),
+        repo: "acme/slow-plugin".to_string(),
+        subdir: None,
+    };
+    let slow_v10 = make_version_header_plugin("slow-plugin", "1.0.0", Some(demo_repo));
+    let zip_v10 = pack_plugin_to_zip(&slow_v10).expect("pack slow-plugin");
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow mock listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}");
+
+    let app = Router::new().route(
+        "/api/repos/acme/slow-plugin/releases/latest",
+        get({
+            let hits = hits.clone();
+            let base_url = base_url.clone();
+            move || async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Json(json!({
+                    "tag_name": "v1.5.0",
+                    "html_url": format!("{base_url}/releases/v1.5.0"),
+                    "assets": []
+                }))
+            }
+        }),
+    );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (manager, _db, live) = setup_manager(&tmp, mock_github_config(&base_url)).await;
+    manager
+        .install_from_zip(&zip_v10, false)
+        .await
+        .expect("install slow-plugin@1.0.0");
+
+    let mut rx = live.subscribe();
+
+    // Fire 5 rapid overlapping background update checks back-to-back.
+    for _ in 0..5 {
+        let snapshot = manager.trigger_background_update_check(true);
+        let entry = snapshot
+            .iter()
+            .find(|s| s.plugin_id == "slow-plugin")
+            .expect("slow-plugin in immediate snapshot");
+        assert!(
+            entry.checking,
+            "every overlapping call must report checking=true"
+        );
+    }
+
+    // Wait for the single in-flight check to complete and emit LiveEvent.
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(LiveEvent::PluginUpdateCheck {
+                    plugin_id,
+                    latest_version,
+                    has_update,
+                    error,
+                }) if plugin_id == "slow-plugin" => {
+                    return (latest_version, has_update, error);
+                }
+                Ok(_) => continue,
+                Err(_) => panic!("broadcast channel closed unexpectedly"),
+            }
+        }
+    })
+    .await
+    .expect("in-flight background check must complete promptly");
+
+    assert_eq!(event.0.as_deref(), Some("1.5.0"));
+    assert!(event.1);
+    assert!(event.2.is_none());
+
+    // Give any hypothetical duplicate task a moment to show up, then assert strictly 1 HTTP hit.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "overlapping trigger_background_update_check calls must deduplicate to 1 HTTP request"
+    );
+
+    // After completion, a subsequent force=true call must be able to run a fresh check (in-flight cleared).
+    let _ = manager.trigger_background_update_check(true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(LiveEvent::PluginUpdateCheck { plugin_id, .. }) = rx.recv().await
+                && plugin_id == "slow-plugin"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("subsequent forced check should run after prior check finished");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }

@@ -31,8 +31,8 @@ use serde_json::{Map, Value, json};
 use crate::bridge::{BridgeDeps, HookBridgeState};
 use crate::builtin::builtin_plugins;
 use crate::github::{
-    GitHubConfig, GitHubSourceSpec, PluginUpdateStatus, build_github_client, check_updates_async,
-    fetch_plugin_from_github, spawn_background_update_check,
+    GitHubConfig, GitHubSourceSpec, PluginUpdateStatus, UpdateCoordinator, build_github_client,
+    check_updates_async, fetch_plugin_from_github, spawn_background_update_check,
 };
 use crate::manifest::{LoadedPlugin, PluginManifest, PluginSource};
 use crate::package::{
@@ -72,6 +72,8 @@ pub struct PluginManager {
     plugins_dir: PathBuf,
     backups_dir: PathBuf,
     github_config: Arc<RwLock<GitHubConfig>>,
+    update_coordinator: UpdateCoordinator,
+    install_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn default_backups_dir(plugins_dir: &Path) -> PathBuf {
@@ -110,6 +112,8 @@ impl PluginManager {
             plugins_dir,
             backups_dir,
             github_config: Arc::new(RwLock::new(GitHubConfig::default())),
+            update_coordinator: UpdateCoordinator::default(),
+            install_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         manager.reload_all()?;
         Ok(manager)
@@ -324,8 +328,24 @@ impl PluginManager {
     }
 
     /// Validates, sandbox-tests in QuickJS, atomically installs, and hot-reloads a plugin `.zip`.
-    pub async fn install_from_zip(&self, zip_bytes: &[u8]) -> Result<LoadedPlugin> {
+    ///
+    /// When `overwrite` is `false`, rejects installation if a plugin (including a built-in plugin)
+    /// with the same `manifest.id` is already loaded.
+    pub async fn install_from_zip(
+        &self,
+        zip_bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<LoadedPlugin> {
         let pkg = inspect_zip_package(zip_bytes, VERSION)?;
+        let _install_guard = self.install_lock.lock().await;
+
+        if !overwrite && self.get_plugin(&pkg.manifest.id).is_some() {
+            return Err(anyhow!(
+                "Plugin '{}' is already installed; pass overwrite=true or use update to replace it",
+                pkg.manifest.id
+            ));
+        }
+
         self.validate_plugin_source(&pkg.manifest, &pkg.code).await?;
 
         let meta = PluginSourceMetadata::local(pkg.manifest.repository.clone());
@@ -342,19 +362,59 @@ impl PluginManager {
 
     /// Fetches a plugin from GitHub over pure HTTPS, validates it in QuickJS, atomically installs
     /// it (creating a backup if overwriting), and hot-reloads it live.
-    pub async fn install_from_github(&self, spec: &str) -> Result<LoadedPlugin> {
+    ///
+    /// When `overwrite` is `false`, rejects installation if a plugin (including a built-in plugin)
+    /// with the same `manifest.id` is already loaded.
+    pub async fn install_from_github(
+        &self,
+        spec: &str,
+        overwrite: bool,
+    ) -> Result<LoadedPlugin> {
         let parsed = GitHubSourceSpec::parse(spec)?;
         let gh_cfg = self.github_config();
         let client = build_github_client(&gh_cfg, gh_cfg.download_timeout)?;
         let pkg = fetch_plugin_from_github(&client, &gh_cfg, &parsed, VERSION).await?;
 
-        self.validate_plugin_source(&pkg.manifest, &pkg.code).await?;
+        let _install_guard = self.install_lock.lock().await;
 
         let repo_meta = pkg
             .manifest
             .repository
             .clone()
             .or_else(|| Some(parsed.to_repository()));
+
+        if let Some(existing) = self.get_plugin(&pkg.manifest.id) {
+            if !overwrite {
+                return Err(anyhow!(
+                    "Plugin '{}' is already installed; pass overwrite=true or use update to replace it",
+                    pkg.manifest.id
+                ));
+            }
+            let incoming_repo = repo_meta
+                .as_ref()
+                .map(|r| r.repo.as_str())
+                .unwrap_or(parsed.repo.as_str());
+            if let Some(existing_repo) = existing.manifest.repository.as_ref()
+                && !existing_repo.repo.eq_ignore_ascii_case(incoming_repo)
+            {
+                tracing::warn!(
+                    plugin_id = %pkg.manifest.id,
+                    existing_repo = %existing_repo.repo,
+                    incoming_repo = %incoming_repo,
+                    existing_source = ?existing.source,
+                    "overwriting installed plugin with package from a different GitHub repository"
+                );
+            } else if existing.source == PluginSource::BuiltIn {
+                tracing::warn!(
+                    plugin_id = %pkg.manifest.id,
+                    incoming_repo = %incoming_repo,
+                    "overwriting built-in plugin with package installed from GitHub"
+                );
+            }
+        }
+
+        self.validate_plugin_source(&pkg.manifest, &pkg.code).await?;
+
         let meta = PluginSourceMetadata::github(repo_meta);
         install_extracted_package(&self.plugins_dir, &self.backups_dir, &pkg, Some(&meta))?;
         self.reload_plugin(&pkg.manifest.id)?;
@@ -379,12 +439,16 @@ impl PluginManager {
             self.deps.live.clone(),
             gh_cfg,
             force,
+            &self.update_coordinator,
         )
         .await
     }
 
     /// Non-blocking update check for UI entry: immediately returns cached snapshot and spawns
     /// background checks that stream [`firefly_core::live::LiveEvent::PluginUpdateCheck`].
+    ///
+    /// Deduplicates in-flight checks per plugin and enforces a global concurrency cap across
+    /// overlapping calls.
     pub fn trigger_background_update_check(&self, force: bool) -> Vec<PluginUpdateStatus> {
         let plugins = self.list_plugins();
         let gh_cfg = self.github_config();
@@ -394,6 +458,7 @@ impl PluginManager {
             self.deps.live.clone(),
             gh_cfg,
             force,
+            &self.update_coordinator,
         )
     }
 
@@ -419,6 +484,8 @@ impl PluginManager {
                 id
             ));
         }
+
+        let _install_guard = self.install_lock.lock().await;
 
         self.validate_plugin_source(&pkg.manifest, &pkg.code).await?;
 
@@ -447,6 +514,8 @@ impl PluginManager {
         id: &str,
         version: Option<&str>,
     ) -> Result<LoadedPlugin> {
+        let _install_guard = self.install_lock.lock().await;
+
         let (resolved_ver, backup_dir) =
             resolve_rollback_backup(&self.backups_dir, id, version)?;
 
@@ -548,7 +617,7 @@ fn load_plugin_from_dir(dir: &Path, builtin_ids: &HashSet<String>) -> Result<Loa
 
     let manifest_raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-    let manifest: PluginManifest = serde_json::from_str(&manifest_raw)
+    let mut manifest: PluginManifest = serde_json::from_str(&manifest_raw)
         .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
     manifest.validate(VERSION)?;
 
@@ -560,6 +629,7 @@ fn load_plugin_from_dir(dir: &Path, builtin_ids: &HashSet<String>) -> Result<Loa
         .ok();
 
     let source = if let Some(meta) = read_source_metadata(dir) {
+        manifest.repository = manifest.repository.or(meta.repository);
         if meta.source.eq_ignore_ascii_case("github") {
             PluginSource::GitHub
         } else {

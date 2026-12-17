@@ -57,7 +57,7 @@ fn load_tray_icon(state: TrayVisualState) -> tauri::Result<Image<'static>> {
         TrayVisualState::Normal => TRAY_ICON_NORMAL_PNG,
         TrayVisualState::Retrying => TRAY_ICON_RETRYING_PNG,
     };
-    Ok(Image::from_bytes(bytes)?.to_owned())
+    Image::from_bytes(bytes)
 }
 
 /// Runtime discovery payload returned to the React UI via `get_runtime_info`.
@@ -261,7 +261,7 @@ fn format_tray_tooltip(snapshot: &LiveStatusSnapshot, proxy_host: &str, proxy_po
     format!("{WINDOW_TITLE}\n运行中 · http://{host}:{proxy_port}")
 }
 
-fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<()> {
+fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<String> {
     let open_item = MenuItem::with_id(app, "open", "打开控制台", true, None::<&str>)?;
     let status_text = format!(
         "代理运行中 · {}:{}",
@@ -299,7 +299,7 @@ fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<()>
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip(initial_tooltip)
+        .tooltip(&initial_tooltip)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -345,7 +345,7 @@ fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<()>
         })
         .build(app)?;
 
-    Ok(())
+    Ok(initial_tooltip)
 }
 
 /// Spawns an event-driven tray tooltip & icon updater that uses zero polling CPU when idle
@@ -355,14 +355,30 @@ fn spawn_tray_tooltip_task(
     live: LiveStateManager,
     proxy_host: String,
     proxy_port: u16,
+    initial_tooltip: String,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     tauri::async_runtime::spawn(async move {
         let mut rx = live.subscribe();
         let initial = live.status_snapshot();
         let mut has_active = initial.active_count > 0;
-        let mut last_tooltip = format_tray_tooltip(&initial, &proxy_host, proxy_port);
+        let mut last_tooltip = initial_tooltip;
         let mut last_visual_state = TrayVisualState::Normal;
+
+        let normal_icon = match load_tray_icon(TrayVisualState::Normal) {
+            Ok(icon) => Some(icon),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to pre-decode normal tray icon");
+                None
+            }
+        };
+        let retrying_icon = match load_tray_icon(TrayVisualState::Retrying) {
+            Ok(icon) => Some(icon),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to pre-decode retrying tray icon");
+                None
+            }
+        };
 
         let update_tray = |snapshot: &LiveStatusSnapshot,
                            last_tip: &mut String,
@@ -374,22 +390,23 @@ fn spawn_tray_tooltip_task(
             }
             if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
                 if *last_tip != next_tip {
-                    if let Err(err) = tray.set_tooltip(Some(next_tip.as_str())) {
-                        tracing::debug!(error = %err, "failed to update tray tooltip");
+                    match tray.set_tooltip(Some(next_tip.as_str())) {
+                        Ok(()) => *last_tip = next_tip,
+                        Err(err) => tracing::debug!(error = %err, "failed to update tray tooltip"),
                     }
-                    *last_tip = next_tip;
                 }
                 if *last_state != next_state {
-                    match load_tray_icon(next_state) {
-                        Ok(icon) => {
-                            if let Err(err) = tray.set_icon(Some(icon)) {
+                    let icon = match next_state {
+                        TrayVisualState::Normal => normal_icon.as_ref(),
+                        TrayVisualState::Retrying => retrying_icon.as_ref(),
+                    };
+                    if let Some(icon) = icon {
+                        let borrowed = Image::new(icon.rgba(), icon.width(), icon.height());
+                        match tray.set_icon(Some(borrowed)) {
+                            Ok(()) => *last_state = next_state,
+                            Err(err) => {
                                 tracing::debug!(error = %err, "failed to update tray icon");
-                            } else {
-                                *last_state = next_state;
                             }
-                        }
-                        Err(err) => {
-                            tracing::debug!(error = %err, "failed to decode tray icon");
                         }
                     }
                 }
@@ -547,12 +564,13 @@ pub fn run() {
 
             spawn_log_prune_task(db, config.clone(), shutdown_token.clone());
 
-            setup_tray(app, &runtime_info)?;
+            let initial_tooltip = setup_tray(app, &runtime_info)?;
             spawn_tray_tooltip_task(
                 app.handle().clone(),
                 live.clone(),
                 runtime_info.proxy_host.clone(),
                 runtime_info.proxy_port,
+                initial_tooltip,
                 shutdown_token,
             );
 
@@ -746,5 +764,17 @@ mod tests {
         assert_eq!(retrying.width(), 64);
         assert_eq!(retrying.height(), 64);
         assert_ne!(normal.rgba(), retrying.rgba());
+
+        for (label, icon) in [("normal", &normal), ("retrying", &retrying)] {
+            let rgba = icon.rgba();
+            let width = icon.width() as usize;
+            for (x, y) in [(0usize, 0usize), (63, 0), (0, 63), (63, 63)] {
+                let alpha = rgba[(y * width + x) * 4 + 3];
+                assert_eq!(
+                    alpha, 0,
+                    "{label} tray icon corner ({x}, {y}) should be transparent"
+                );
+            }
+        }
     }
 }

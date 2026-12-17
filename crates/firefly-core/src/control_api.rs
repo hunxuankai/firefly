@@ -589,6 +589,14 @@ fn is_allowed_local_origin(origin: &str) -> bool {
     let Ok(parsed) = Url::parse(origin) else {
         return false;
     };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return false;
+    }
     let scheme = parsed.scheme();
     let Some(host) = parsed.host_str() else {
         return false;
@@ -615,7 +623,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -763,6 +771,20 @@ where
     D: Deserializer<'de>,
 {
     Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+/// Deserializes a JSON field into `Option<Option<Value>>` so omitted (`None`),
+/// explicit `null` (`Some(None)`), and non-null JSON values (`Some(Some(v))`) are distinguished.
+fn deserialize_nullable_value<'de, D>(deserializer: D) -> Result<Option<Option<Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    if val.is_null() {
+        Ok(Some(None))
+    } else {
+        Ok(Some(Some(val)))
+    }
 }
 
 fn sanitize_settings(cfg: &AppConfig) -> Value {
@@ -1331,26 +1353,31 @@ async fn probe_site(
 // 3. Plugins Endpoints
 // ============================================================================
 
-async fn list_plugins(State(state): State<ControlState>) -> Json<Value> {
-    let plugins = state.plugins.list_plugins();
-    Json(json!({ "plugins": plugins }))
+async fn list_plugins(State(state): State<ControlState>) -> Result<Json<Value>, ApiError> {
+    let plugins_admin = Arc::clone(&state.plugins);
+    let plugins = tokio::task::spawn_blocking(move || plugins_admin.list_plugins())
+        .await
+        .map_err(|err| ApiError::internal(format!("list plugins task failed: {err}")))?;
+    Ok(Json(json!({ "plugins": plugins })))
 }
 
 async fn get_plugin(
     State(state): State<ControlState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<PluginDetailDto>, ApiError> {
-    let detail = state
-        .plugins
-        .get_plugin(&id)
+    let plugins_admin = Arc::clone(&state.plugins);
+    let id_lookup = id.clone();
+    let detail = tokio::task::spawn_blocking(move || plugins_admin.get_plugin(&id_lookup))
+        .await
+        .map_err(|err| ApiError::internal(format!("get plugin task failed: {err}")))?
         .ok_or_else(|| ApiError::not_found("plugin_not_found", format!("plugin '{id}' not found")))?;
     Ok(Json(detail))
 }
 
 #[derive(Debug, Deserialize)]
 struct UpdatePluginConfigRequest {
-    #[serde(default)]
-    config: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_nullable_value")]
+    config: Option<Option<Value>>,
     #[serde(default)]
     enabled: Option<bool>,
 }
@@ -1360,7 +1387,12 @@ async fn update_plugin_config(
     AxumPath(id): AxumPath<String>,
     ApiJson(req): ApiJson<UpdatePluginConfigRequest>,
 ) -> Result<Json<PluginSummaryDto>, ApiError> {
-    if state.plugins.get_plugin(&id).is_none() {
+    let plugins_admin = Arc::clone(&state.plugins);
+    let id_check = id.clone();
+    let exists = tokio::task::spawn_blocking(move || plugins_admin.get_plugin(&id_check).is_some())
+        .await
+        .map_err(|err| ApiError::internal(format!("plugin lookup task failed: {err}")))?;
+    if !exists {
         return Err(ApiError::not_found(
             "plugin_not_found",
             format!("plugin '{id}' not found"),
@@ -1369,16 +1401,20 @@ async fn update_plugin_config(
 
     let id_clone = id.clone();
     update_config_atomically(&state, move |cfg| {
-        if let Some(val) = req.config {
-            if val.is_null() {
-                cfg.plugin_configs.remove(&id_clone);
-            } else if val.is_object() {
-                cfg.plugin_configs.insert(id_clone.clone(), val);
-            } else {
-                return Err(ApiError::bad_request(
-                    "invalid_plugin_config",
-                    "plugin config must be a JSON object or null",
-                ));
+        if let Some(config_opt) = req.config {
+            match config_opt {
+                None => {
+                    cfg.plugin_configs.remove(&id_clone);
+                }
+                Some(val) if val.is_object() => {
+                    cfg.plugin_configs.insert(id_clone.clone(), val);
+                }
+                Some(_) => {
+                    return Err(ApiError::bad_request(
+                        "invalid_plugin_config",
+                        "plugin config must be a JSON object or null",
+                    ));
+                }
             }
         }
         if let Some(enabled) = req.enabled {
@@ -1392,9 +1428,11 @@ async fn update_plugin_config(
     })
     .await?;
 
-    let updated = state
-        .plugins
-        .get_plugin(&id)
+    let plugins_admin = Arc::clone(&state.plugins);
+    let id_fetch = id.clone();
+    let updated = tokio::task::spawn_blocking(move || plugins_admin.get_plugin(&id_fetch))
+        .await
+        .map_err(|err| ApiError::internal(format!("plugin lookup task failed: {err}")))?
         .ok_or_else(|| ApiError::not_found("plugin_not_found", format!("plugin '{id}' not found")))?;
     Ok(Json(updated.summary))
 }
@@ -2127,6 +2165,31 @@ fn format_request_action(
     }
 }
 
+async fn read_body_prefix(mut body: Body, max_bytes: usize) -> Result<(Bytes, bool), ApiError> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| {
+            ApiError::internal(format!("failed to read upstream response body: {err}"))
+        })?;
+        if let Ok(data) = frame.into_data() {
+            if data.is_empty() {
+                continue;
+            }
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if data.len() > remaining {
+                if remaining > 0 {
+                    buf.extend_from_slice(&data[..remaining]);
+                }
+                truncated = true;
+                break;
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok((Bytes::from(buf), truncated))
+}
+
 async fn execute_test_pipeline(
     state: &ControlState,
     req: TestPipelineRequest,
@@ -2163,25 +2226,36 @@ async fn execute_test_pipeline(
     })?;
 
     let trimmed_path = req.path.trim();
-    if trimmed_path.is_empty() {
+    let (raw_path, embedded_query) = match trimmed_path.split_once('?') {
+        Some((p, q)) => (p.trim(), Some(q.trim().trim_start_matches('?'))),
+        None => (trimmed_path, None),
+    };
+    if raw_path.is_empty() {
         return Err(ApiError::bad_request(
             "invalid_path",
             "path must not be empty",
         ));
     }
-    let normalized_path = if trimmed_path.starts_with('/') {
-        trimmed_path.to_string()
+    let normalized_path = if raw_path.starts_with('/') {
+        raw_path.to_string()
     } else {
-        format!("/{trimmed_path}")
+        format!("/{raw_path}")
     };
 
-    let query = req
+    let embedded_query = embedded_query.filter(|q| !q.is_empty());
+    let explicit_query = req
         .query
         .as_deref()
         .map(str::trim)
         .map(|q| q.trim_start_matches('?'))
-        .filter(|q| !q.is_empty())
-        .map(str::to_string);
+        .filter(|q| !q.is_empty());
+
+    let query = match (embedded_query, explicit_query) {
+        (Some(eq), Some(xq)) => Some(format!("{eq}&{xq}")),
+        (Some(eq), None) => Some(eq.to_string()),
+        (None, Some(xq)) => Some(xq.to_string()),
+        (None, None) => None,
+    };
 
     let mut headers: HashMap<String, String> = req
         .headers
@@ -2290,13 +2364,10 @@ async fn execute_test_pipeline(
             resp_headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
         }
     }
-    let resp_body_bytes = Limited::new(resp.into_body(), MAX_DEBUG_RESPONSE_BYTES)
-        .collect()
-        .await
-        .map(|c| c.to_bytes())
-        .unwrap_or_default();
+    let (resp_body_bytes, resp_body_truncated) =
+        read_body_prefix(resp.into_body(), MAX_DEBUG_RESPONSE_BYTES).await?;
     let resp_body_text = String::from_utf8_lossy(&resp_body_bytes).into_owned();
-    let resp_body_json = if resp_body_bytes.is_empty() {
+    let resp_body_json = if resp_body_truncated || resp_body_bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice::<Value>(&resp_body_bytes).unwrap_or(Value::Null)
@@ -2335,6 +2406,7 @@ async fn execute_test_pipeline(
             "headers": resp_headers,
             "bodyText": resp_body_text,
             "bodyJson": resp_body_json,
+            "truncated": resp_body_truncated,
         },
     }))
 }
@@ -2497,7 +2569,7 @@ pub async fn start_servers(
         (cfg.proxy_host.clone(), cfg.proxy_port, cfg.control_port)
     };
 
-    let proxy_listener = TcpListener::bind(format!("{proxy_host}:{proxy_port}"))
+    let proxy_listener = TcpListener::bind((proxy_host.as_str(), proxy_port))
         .await
         .with_context(|| format!("failed to bind proxy server on {proxy_host}:{proxy_port}"))?;
     let proxy_addr = proxy_listener

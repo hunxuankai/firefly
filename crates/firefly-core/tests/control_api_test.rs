@@ -132,17 +132,30 @@ async fn bearer_auth_and_cors_enforcement() {
         Some("http://tauri.localhost")
     );
 
-    // Remote non-localhost origin must NOT get CORS allow-origin header
-    let resp = h
-        .client
-        .get(format!("{}/api/v1/system/info", h.base_url))
-        .header("Origin", "https://evil.example.com")
-        .bearer_auth(&h.token)
-        .send()
-        .await
-        .expect("send request");
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(resp.headers().get("access-control-allow-origin").is_none());
+    // Remote / spoofed origins must NOT get CORS allow-origin header
+    for rejected_origin in [
+        "https://evil.example.com",
+        "http://localhost.evil.com",
+        "http://evil.com@localhost",
+        "http://user:pass@localhost:1420",
+        "http://localhost/path",
+        "http://localhost?foo=bar",
+        "http://localhost#frag",
+    ] {
+        let resp = h
+            .client
+            .get(format!("{}/api/v1/system/info", h.base_url))
+            .header("Origin", rejected_origin)
+            .bearer_auth(&h.token)
+            .send()
+            .await
+            .expect("send request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers().get("access-control-allow-origin").is_none(),
+            "origin '{rejected_origin}' must not be allowed by CORS"
+        );
+    }
 }
 
 #[tokio::test]
@@ -302,7 +315,7 @@ async fn sites_crud_activate_and_probe() {
 
     let h = spawn_control_api(AppConfig::default()).await;
 
-    // Create site -> 201 Created, api_key masked & never leaked
+    // Create site -> 201 Created, api_key masked & never leaked, accepts camelCase `pluginId`
     let create_resp = h
         .client
         .post(format!("{}/api/v1/sites", h.base_url))
@@ -313,7 +326,14 @@ async fn sites_crud_activate_and_probe() {
             "base_url": upstream_url,
             "protocols": ["openai", "anthropic"],
             "auth_mode": "use_site_key",
-            "api_key": "sk-upstream-secret-9999"
+            "api_key": "sk-upstream-secret-9999",
+            "plugins": [
+                {
+                    "pluginId": "auto-retry",
+                    "enabled": true,
+                    "config": { "maxTotalRetries": 5 }
+                }
+            ]
         }))
         .send()
         .await
@@ -324,6 +344,9 @@ async fn sites_crud_activate_and_probe() {
     assert_eq!(created["has_api_key"], true);
     assert_eq!(created["api_key_masked"], "sk-u****9999");
     assert!(created.get("api_key").is_none());
+    assert_eq!(created["plugins"][0]["plugin_id"], "auto-retry");
+    assert_eq!(created["plugins"][0]["enabled"], true);
+    assert_eq!(created["plugins"][0]["config"]["maxTotalRetries"], 5);
 
     // Duplicate ID -> 409 Conflict
     let dup_resp = h
@@ -769,4 +792,96 @@ async fn start_servers_writes_and_cleans_up_runtime_json() {
 
     bundle.shutdown().await;
     assert!(!RuntimeInfo::path_in_dir(tmp.path()).exists());
+}
+
+#[tokio::test]
+async fn debug_test_pipeline_truncates_oversized_response_and_splits_embedded_query() {
+    const TWO_MIB: usize = 2 * 1024 * 1024;
+    let oversized_payload = "A".repeat(TWO_MIB + 4096);
+
+    let mock_upstream = Router::new()
+        .route(
+            "/v1/large",
+            post(move || {
+                let body = oversized_payload.clone();
+                async move { (StatusCode::OK, [("content-type", "text/plain")], body) }
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(|uri: axum::http::Uri| async move {
+                let query = uri.query().unwrap_or("").to_string();
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({ "query": query })),
+                )
+            }),
+        );
+    let upstream_url = spawn_axum(mock_upstream).await;
+
+    let initial_cfg = AppConfig {
+        active_site_id: Some("alpha".to_string()),
+        sites: vec![SiteConfig {
+            id: "alpha".to_string(),
+            name: "Alpha".to_string(),
+            base_url: upstream_url,
+            protocols: vec!["anthropic".to_string()],
+            auth_mode: AuthMode::Passthrough,
+            api_key: None,
+            proxy_url: None,
+            plugins: Vec::new(),
+        }],
+        ..AppConfig::default()
+    };
+
+    let h = spawn_control_api(initial_cfg).await;
+
+    // 1. Oversized (> 2 MiB) upstream response returns captured prefix + truncated: true
+    let large_res: Value = h
+        .client
+        .post(format!("{}/api/v1/debug/test-pipeline", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({
+            "siteId": "alpha",
+            "method": "POST",
+            "path": "/v1/large",
+            "executeUpstream": true
+        }))
+        .send()
+        .await
+        .expect("large pipeline")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(large_res["upstreamResponse"]["status"], 200);
+    assert_eq!(large_res["upstreamResponse"]["truncated"], true);
+    let body_text = large_res["upstreamResponse"]["bodyText"]
+        .as_str()
+        .expect("bodyText string");
+    assert_eq!(body_text.len(), TWO_MIB);
+    assert!(body_text.bytes().all(|b| b == b'A'));
+    assert!(large_res["upstreamResponse"]["bodyJson"].is_null());
+
+    // 2. Embedded ?query in path combines cleanly with explicit query (no double '?')
+    let query_res: Value = h
+        .client
+        .post(format!("{}/api/v1/debug/test-pipeline", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({
+            "siteId": "alpha",
+            "method": "POST",
+            "path": "/v1/messages?a=1",
+            "query": "b=2",
+            "executeUpstream": true
+        }))
+        .send()
+        .await
+        .expect("query pipeline")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(query_res["protocol"], "anthropic");
+    assert_eq!(query_res["upstreamResponse"]["status"], 200);
+    assert_eq!(query_res["upstreamResponse"]["truncated"], false);
+    assert_eq!(query_res["upstreamResponse"]["bodyJson"]["query"], "a=1&b=2");
 }

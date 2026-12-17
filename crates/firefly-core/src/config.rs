@@ -75,6 +75,7 @@ pub fn mask_secret(secret: &str) -> String {
 /// Ordered plugin binding attached to a specific site.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SitePluginBinding {
+    #[serde(alias = "pluginId")]
     pub plugin_id: String,
     #[serde(default = "default_true")]
     pub enabled: bool,

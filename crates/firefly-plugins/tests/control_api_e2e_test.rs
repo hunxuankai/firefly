@@ -196,6 +196,39 @@ async fn plugins_list_detail_config_and_sdk_self_docs() {
     assert_eq!(updated["enabled"], false);
     assert_eq!(updated["globalConfig"]["maxTotalRetries"], 12);
 
+    // Omitting `config` leaves existing globalConfig intact while toggling `enabled`
+    let preserved: Value = h
+        .client
+        .put(format!("{}/api/v1/plugins/auto-retry/config", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .expect("put plugin enabled only")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(preserved["enabled"], true);
+    assert_eq!(preserved["globalConfig"]["maxTotalRetries"], 12);
+
+    // Explicit `{"config": null}` clears globalConfig
+    let cleared: Value = h
+        .client
+        .put(format!("{}/api/v1/plugins/auto-retry/config", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "config": null }))
+        .send()
+        .await
+        .expect("clear plugin config")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(cleared["enabled"], true);
+    assert!(
+        cleared["globalConfig"].is_null(),
+        "expected globalConfig to be null after clearing, got: {cleared}"
+    );
+
     // GET /api/v1/sdk/overview
     let overview: Value = h
         .client

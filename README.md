@@ -95,8 +95,8 @@ pnpm build:ui
 # 3. Build the Rust CLI & headless daemon
 cargo build --release --bin firefly
 
-# 4. Build the Tauri 2 desktop tray application
-cargo build --release --manifest-path src-tauri/Cargo.toml
+# 4. Build the Tauri 2 desktop tray application (with embedded production UI)
+cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 ```
 
 ### Headless Daemon & CLI Usage

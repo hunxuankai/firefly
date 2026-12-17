@@ -95,8 +95,8 @@ pnpm build:ui
 # 3. 编译 Rust CLI 与无头守护进程
 cargo build --release --bin firefly
 
-# 4. 编译 Tauri 2 桌面托盘程序
-cargo build --release --manifest-path src-tauri/Cargo.toml
+# 4. 编译 Tauri 2 桌面托盘程序（启用 custom-protocol 内嵌前端构建产物）
+cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 ```
 
 ### 命令行与无头模式使用

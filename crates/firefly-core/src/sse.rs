@@ -120,7 +120,7 @@ impl SseFrame {
             .is_some_and(|ty| ty == "content_block_delta" || ty.ends_with(".delta"))
     }
 
-    fn is_error_frame(&self) -> bool {
+    pub fn is_error_frame(&self) -> bool {
         if let Some(ty) = self.effective_type()
             && (matches!(ty, "error" | "response.failed" | "response.incomplete")
                 || ty.ends_with(".error")

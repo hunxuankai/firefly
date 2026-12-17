@@ -117,7 +117,7 @@ fn matches_endpoint(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn is_openai_responses_path(path: &str) -> bool {
+pub(crate) fn is_openai_responses_path(path: &str) -> bool {
     matches_endpoint(path, "/v1/responses") || matches_endpoint(path, "/responses")
 }
 

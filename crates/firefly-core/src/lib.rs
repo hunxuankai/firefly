@@ -5,6 +5,7 @@ pub mod db;
 pub mod hooks;
 pub mod live;
 pub mod protocol;
+pub mod proxy;
 pub mod sse;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

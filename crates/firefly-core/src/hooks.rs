@@ -146,6 +146,7 @@ pub enum ResponseBodyAction {
     #[default]
     Pass,
     Replace(Bytes),
+    SseEvents(Vec<SynthesizedSseEvent>),
 }
 
 /// Input payload passed to `on_enrich_diagnostics`.

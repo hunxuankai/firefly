@@ -190,6 +190,11 @@ impl SseFrameParser {
         Self::default()
     }
 
+    /// Returns the number of buffered bytes currently awaiting a frame delimiter.
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Appends a chunk of bytes and returns all complete SSE frames parsed so far.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
         if !chunk.is_empty() {

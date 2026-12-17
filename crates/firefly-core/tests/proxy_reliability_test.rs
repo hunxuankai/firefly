@@ -24,7 +24,7 @@ use firefly_core::hooks::{
 use firefly_core::live::LiveStateManager;
 use firefly_core::proxy::{ProxyState, SiteClientPool, router as proxy_router};
 use flate2::Compression;
-use flate2::write::GzEncoder;
+use flate2::write::{GzEncoder, ZlibEncoder};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -88,6 +88,21 @@ fn gzip_compress(input: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(input).expect("gzip write");
     encoder.finish().expect("gzip finish")
+}
+
+fn zlib_deflate_compress(input: &[u8]) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(input).expect("zlib write");
+    encoder.finish().expect("zlib finish")
+}
+
+fn brotli_compress(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
+        encoder.write_all(input).expect("brotli write");
+    }
+    out
 }
 
 // ============================================================================
@@ -1319,5 +1334,598 @@ async fn large_body_streams_passthrough_without_retry_and_connect_errors_retry()
     assert_eq!(dead_logs.len(), 1);
     assert_eq!(dead_logs[0].attempts, 3);
     assert_eq!(dead_logs[0].retries, 2);
+}
+
+// ============================================================================
+// 9. RFC 1950 `deflate` (zlib) and `br` (Brotli) transparent decompression
+// ============================================================================
+
+#[tokio::test]
+async fn transparent_deflate_zlib_and_brotli_decompression() {
+    let upstream_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                let raw = br#"{"id":"chatcmpl-deflate","choices":[{"message":{"content":"hello rfc1950 deflate"}}]}"#;
+                let compressed = zlib_deflate_compress(raw);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .header("content-encoding", "deflate")
+                    .header("content-length", compressed.len().to_string())
+                    .body(Body::from(compressed))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(|| async {
+                let sse_payload = concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_br\",\"content\":[]}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"streamed brotli\"}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                );
+                let compressed = brotli_compress(sse_payload.as_bytes());
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+                tokio::spawn(async move {
+                    for chunk in compressed.chunks(16) {
+                        let _ = tx.send(Ok(Bytes::copy_from_slice(chunk))).await;
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .header("content-encoding", "br")
+                    .body(Body::from_stream(ReceiverStream::new(rx)))
+                    .unwrap()
+            }),
+        );
+
+    let (upstream_url, _) = spawn_server(upstream_app).await;
+    let mut cfg = AppConfig::default();
+    cfg.sites.push(make_site(
+        "codec-site",
+        &upstream_url,
+        AuthMode::Passthrough,
+        None,
+    ));
+    cfg.active_site_id = Some("codec-site".into());
+
+    let (proxy_url, _state, _dir) = spawn_proxy(cfg, Arc::new(NoopDispatcher)).await;
+    let client = raw_test_client();
+
+    // RFC 1950 zlib-wrapped deflate JSON
+    let deflate_resp = client
+        .post(format!("{proxy_url}/v1/chat/completions"))
+        .header("accept-encoding", "deflate")
+        .body(r#"{"stream":false}"#)
+        .send()
+        .await
+        .expect("deflate request");
+    assert_eq!(deflate_resp.status(), StatusCode::OK);
+    assert!(
+        deflate_resp.headers().get("content-encoding").is_none(),
+        "proxy must strip content-encoding after deflate decompression"
+    );
+    let deflate_json: Value = deflate_resp.json().await.expect("parse deflate json");
+    assert_eq!(
+        deflate_json["choices"][0]["message"]["content"],
+        json!("hello rfc1950 deflate")
+    );
+
+    // Brotli streaming SSE
+    let br_resp = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("accept-encoding", "br")
+        .body(r#"{"stream":true}"#)
+        .send()
+        .await
+        .expect("brotli request");
+    assert_eq!(br_resp.status(), StatusCode::OK);
+    assert!(
+        br_resp.headers().get("content-encoding").is_none(),
+        "proxy must strip content-encoding after brotli decompression"
+    );
+    let br_text = br_resp.text().await.expect("brotli sse text");
+    assert!(br_text.contains("msg_br"));
+    assert!(br_text.contains("streamed brotli"));
+    assert!(br_text.contains("message_stop"));
+}
+
+// ============================================================================
+// 10. Persistent heartbeat fires across repeated short retries
+// ============================================================================
+
+#[tokio::test]
+async fn persistent_heartbeat_fires_across_multiple_short_retries() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream_app = Router::new().route(
+        "/v1/messages",
+        post({
+            let hits = hits.clone();
+            move || {
+                let hits = hits.clone();
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 4 {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({"error": {"type": "rate_limit_error", "message": "short retry"}})),
+                        )
+                            .into_response()
+                    } else {
+                        let sse = concat!(
+                            "event: message_start\n",
+                            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_short_retry\",\"content\":[]}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"done after 4 retries\"}}\n\n",
+                            "event: message_stop\n",
+                            "data: {\"type\":\"message_stop\"}\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }
+                }
+            }
+        }),
+    );
+
+    let (upstream_url, _) = spawn_server(upstream_app).await;
+    let mut cfg = AppConfig::default();
+    cfg.sites.push(make_site(
+        "short-retry-site",
+        &upstream_url,
+        AuthMode::Passthrough,
+        None,
+    ));
+    cfg.active_site_id = Some("short-retry-site".into());
+
+    // Each retry sleeps 40ms (< 90ms heartbeat), but 4 retries × 40ms = 160ms > 90ms!
+    let dispatcher = Arc::new(RetryOnSseErrorDispatcher {
+        delay_ms: 40,
+        heartbeat_ms: 90,
+        idle_timeout_ms: 5_000,
+        max_retries: 5,
+    });
+    let (proxy_url, _state, _dir) = spawn_proxy(cfg, dispatcher).await;
+    let client = raw_test_client();
+
+    let resp = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("content-type", "application/json")
+        .body(r#"{"stream":true}"#)
+        .send()
+        .await
+        .expect("short retries request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.expect("short retries body");
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    assert!(
+        body.contains("event: ping\ndata: {\"type\":\"ping\"}\n\n"),
+        "persistent heartbeat deadline must fire across 4x40ms retries with 90ms interval: {body}"
+    );
+    assert!(body.contains("done after 4 retries"));
+}
+
+// ============================================================================
+// 11. Oversized non-SSE 200 response (> 2 MiB) streams intact without truncation
+// ============================================================================
+
+#[tokio::test]
+async fn oversized_non_sse_200_response_streams_intact_without_truncation() {
+    let payload_size = 2 * 1024 * 1024 + 256 * 1024; // 2.25 MiB (> 2 MiB buffer limit)
+    let expected: Vec<u8> = (0..payload_size).map(|i| (i % 251) as u8).collect();
+    let expected_chunked = Arc::new(expected.clone());
+    let expected_sized = Arc::new(expected.clone());
+
+    let upstream_app = Router::new()
+        .route(
+            "/v1/large-chunked",
+            post({
+                let data = expected_chunked.clone();
+                move || {
+                    let data = data.clone();
+                    async move {
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+                        tokio::spawn(async move {
+                            for chunk in data.chunks(64 * 1024) {
+                                if tx.send(Ok(Bytes::copy_from_slice(chunk))).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/octet-stream")
+                            .body(Body::from_stream(ReceiverStream::new(rx)))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/large-sized",
+            post({
+                let data = expected_sized.clone();
+                move || {
+                    let data = data.clone();
+                    async move {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/octet-stream")
+                            .header("content-length", data.len().to_string())
+                            .body(Body::from(Bytes::from((*data).clone())))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+
+    let (upstream_url, _) = spawn_server(upstream_app).await;
+    let mut cfg = AppConfig::default();
+    cfg.sites.push(make_site(
+        "oversized-resp-site",
+        &upstream_url,
+        AuthMode::Passthrough,
+        None,
+    ));
+    cfg.active_site_id = Some("oversized-resp-site".into());
+
+    let (proxy_url, _state, _dir) = spawn_proxy(cfg, Arc::new(NoopDispatcher)).await;
+    let client = raw_test_client();
+
+    // Chunked response exceeding 2 MiB while reading -> downgrades seamlessly to streaming passthrough
+    let resp_chunked = client
+        .post(format!("{proxy_url}/v1/large-chunked"))
+        .body("{}")
+        .send()
+        .await
+        .expect("large chunked request");
+    assert_eq!(resp_chunked.status(), StatusCode::OK);
+    let got_chunked = resp_chunked.bytes().await.expect("read large chunked body");
+    assert_eq!(got_chunked.len(), expected.len());
+    assert_eq!(got_chunked.as_ref(), expected.as_slice());
+
+    // Declared Content-Length > 2 MiB -> immediately streams passthrough intact
+    let resp_sized = client
+        .post(format!("{proxy_url}/v1/large-sized"))
+        .body("{}")
+        .send()
+        .await
+        .expect("large sized request");
+    assert_eq!(resp_sized.status(), StatusCode::OK);
+    let got_sized = resp_sized.bytes().await.expect("read large sized body");
+    assert_eq!(got_sized.len(), expected.len());
+    assert_eq!(got_sized.as_ref(), expected.as_slice());
+}
+
+// ============================================================================
+// 12. Query-string secret redaction in SQLite replay_payload_json
+// ============================================================================
+
+#[tokio::test]
+async fn query_string_secrets_and_api_key_header_are_redacted_in_sqlite_logs() {
+    let upstream_app = Router::new().fallback(any(|uri: Uri| async move {
+        (
+            StatusCode::OK,
+            axum::Json(json!({ "received_query": uri.query() })),
+        )
+    }));
+
+    let (upstream_url, _) = spawn_server(upstream_app).await;
+    let mut cfg = AppConfig::default();
+    cfg.sites.push(make_site(
+        "redact-site",
+        &upstream_url,
+        AuthMode::Passthrough,
+        None,
+    ));
+    cfg.active_site_id = Some("redact-site".into());
+
+    let (proxy_url, state, _dir) = spawn_proxy(cfg, Arc::new(NoopDispatcher)).await;
+    let client = raw_test_client();
+
+    let resp = client
+        .post(format!(
+            "{proxy_url}/v1beta/models/gemini-2.5-pro:generateContent?alt=sse&key=secret123&API_KEY=topsecret&access_token=tok999&safe=ok"
+        ))
+        .header("api-key", "azure-secret-header-value")
+        .body("{}")
+        .send()
+        .await
+        .expect("redact request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("redact json");
+    // Upstream still receives the real query parameter!
+    assert_eq!(
+        body["received_query"],
+        json!("alt=sse&key=secret123&API_KEY=topsecret&access_token=tok999&safe=ok")
+    );
+
+    let logs = state
+        .db
+        .query_logs(&LogQueryFilter {
+            site_id: Some("redact-site".into()),
+            ..Default::default()
+        })
+        .expect("query redact logs");
+    assert_eq!(logs.len(), 1);
+    let replay_raw = logs[0]
+        .replay_payload_json
+        .as_deref()
+        .expect("replay_payload_json present");
+    assert!(!replay_raw.contains("secret123"));
+    assert!(!replay_raw.contains("topsecret"));
+    assert!(!replay_raw.contains("tok999"));
+    assert!(!replay_raw.contains("azure-secret-header-value"));
+
+    let replay: Value = serde_json::from_str(replay_raw).expect("parse replay json");
+    assert_eq!(
+        replay["query"],
+        json!("alt=sse&key=[REDACTED]&API_KEY=[REDACTED]&access_token=[REDACTED]&safe=ok")
+    );
+    assert!(replay["headers"].get("api-key").is_none());
+}
+
+// ============================================================================
+// 13. on_response_body returning ResponseBodyAction::SseEvents after heartbeat_opened
+// ============================================================================
+
+struct HeartbeatBodyToSseDispatcher;
+
+#[async_trait]
+impl PluginDispatcher for HeartbeatBodyToSseDispatcher {
+    async fn on_request(
+        &self,
+        _ctx: &HookContextInfo,
+        _input: &RequestHookInput,
+    ) -> HookResult<RequestHookAction> {
+        HookResult::default()
+    }
+
+    async fn classify_attempt(
+        &self,
+        _ctx: &HookContextInfo,
+        input: &AttemptFailureInput,
+    ) -> HookResult<AttemptDecision> {
+        if input.status == Some(429) {
+            return HookResult::new(AttemptDecision::Retry {
+                bucket: "rate".into(),
+                delay_ms: 120,
+                max_bucket_retries: Some(1),
+                max_total_retries: Some(1),
+                reason: "rate_limited".into(),
+                rate_limit_kind: Some("rpm".into()),
+                message: None,
+                heartbeat_interval_ms: Some(40),
+                upstream_idle_timeout_ms: Some(5_000),
+            });
+        }
+        HookResult::default()
+    }
+
+    async fn on_response_headers(
+        &self,
+        _ctx: &HookContextInfo,
+        _status: u16,
+        _headers: &HashMap<String, String>,
+    ) -> HookResult<ResponseHeadersAction> {
+        HookResult::default()
+    }
+
+    async fn on_sse_event(
+        &self,
+        _ctx: &HookContextInfo,
+        _frame: &firefly_core::sse::SseFrame,
+        _heartbeat_opened: bool,
+    ) -> HookResult<SseEventAction> {
+        HookResult::default()
+    }
+
+    async fn on_response_body(
+        &self,
+        _ctx: &HookContextInfo,
+        status: u16,
+        _content_type: &str,
+        body: &Bytes,
+        heartbeat_opened: bool,
+    ) -> HookResult<ResponseBodyAction> {
+        if heartbeat_opened && status == 200 {
+            let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let text = parsed["text"].as_str().unwrap_or("fallback");
+            return HookResult::new(ResponseBodyAction::SseEvents(vec![
+                SynthesizedSseEvent {
+                    event: Some("content_block_delta".into()),
+                    data: json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}).to_string(),
+                },
+                SynthesizedSseEvent {
+                    event: Some("message_stop".into()),
+                    data: json!({"type": "message_stop"}).to_string(),
+                },
+            ]));
+        }
+        HookResult::default()
+    }
+
+    async fn on_enrich_diagnostics(
+        &self,
+        _ctx: &HookContextInfo,
+        _input: &DiagnosticsInput,
+    ) -> HookResult<DiagnosticsEnrichment> {
+        HookResult::default()
+    }
+
+    fn site_timeouts(&self, _site: &SiteConfig) -> (u64, u64) {
+        (40, 5_000)
+    }
+}
+
+#[tokio::test]
+async fn on_response_body_sse_events_after_heartbeat_opened_emits_clean_sse() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream_app = Router::new().route(
+        "/v1/messages",
+        post({
+            let hits = hits.clone();
+            move || {
+                let hits = hits.clone();
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({"error": {"message": "retry me"}})),
+                        )
+                            .into_response()
+                    } else {
+                        // Upstream returns non-SSE JSON after heartbeat SSE was already opened!
+                        (StatusCode::OK, axum::Json(json!({"text": "clean converted sse"})))
+                            .into_response()
+                    }
+                }
+            }
+        }),
+    );
+
+    let (upstream_url, _) = spawn_server(upstream_app).await;
+    let mut cfg = AppConfig::default();
+    cfg.sites.push(make_site(
+        "hb-body-site",
+        &upstream_url,
+        AuthMode::Passthrough,
+        None,
+    ));
+    cfg.active_site_id = Some("hb-body-site".into());
+
+    let (proxy_url, state, _dir) =
+        spawn_proxy(cfg, Arc::new(HeartbeatBodyToSseDispatcher)).await;
+    let client = raw_test_client();
+
+    let resp = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("content-type", "application/json")
+        .body(r#"{"stream":true}"#)
+        .send()
+        .await
+        .expect("heartbeat body sse request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.expect("heartbeat body sse text");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(
+        body.contains("event: ping\ndata: {\"type\":\"ping\"}\n\n"),
+        "expected heartbeat ping before converted events: {body}"
+    );
+    assert!(
+        body.contains("event: content_block_delta\ndata: "),
+        "expected clean event: content_block_delta frame without double wrapping: {body}"
+    );
+    assert!(body.contains("clean converted sse"));
+    assert!(body.contains("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+    assert!(
+        !body.contains("data: event:"),
+        "must not double-wrap SSE wire frames: {body}"
+    );
+
+    let logs = state
+        .db
+        .query_logs(&LogQueryFilter {
+            site_id: Some("hb-body-site".into()),
+            ..Default::default()
+        })
+        .expect("query logs");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].status, Some(200));
+}
+
+// ============================================================================
+// 14. SSE probe retry budget exhaustion forwards real upstream error frame
+// ============================================================================
+
+#[tokio::test]
+async fn sse_probe_retry_budget_exhaustion_forwards_real_upstream_error_frame() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream_app = Router::new().route(
+        "/v1/messages",
+        post({
+            let hits = hits.clone();
+            move || {
+                let hits = hits.clone();
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let payload = format!(
+                        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_try_{n}\",\"content\":[]}}}}\n\nevent: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"Real upstream error attempt {n}\"}}}}\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(payload))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+
+    let (upstream_url, _) = spawn_server(upstream_app).await;
+    let mut cfg = AppConfig::default();
+    cfg.sites.push(make_site(
+        "probe-exhaust-site",
+        &upstream_url,
+        AuthMode::Passthrough,
+        None,
+    ));
+    cfg.active_site_id = Some("probe-exhaust-site".into());
+
+    let dispatcher = Arc::new(RetryOnSseErrorDispatcher {
+        delay_ms: 10,
+        heartbeat_ms: 5_000,
+        idle_timeout_ms: 5_000,
+        max_retries: 1,
+    });
+    let (proxy_url, state, _dir) = spawn_proxy(cfg, dispatcher).await;
+    let client = raw_test_client();
+
+    let resp = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("content-type", "application/json")
+        .body(r#"{"stream":true}"#)
+        .send()
+        .await
+        .expect("probe exhaustion request");
+    // Real upstream SSE stream is opened with HTTP 200 and forwards the actual error frame from attempt 2
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.expect("probe exhaustion body");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(
+        !body.contains("msg_try_1"),
+        "discarded attempt 1 prelude must not leak: {body}"
+    );
+    assert!(
+        body.contains("Real upstream error attempt 2"),
+        "real upstream SSE error frame must be forwarded on budget exhaustion: {body}"
+    );
+    assert!(
+        !body.contains("retry budget exhausted"),
+        "must forward real upstream error instead of generic proxy message: {body}"
+    );
+
+    let logs = state
+        .db
+        .query_logs(&LogQueryFilter {
+            site_id: Some("probe-exhaust-site".into()),
+            ..Default::default()
+        })
+        .expect("query probe exhaustion logs");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].attempts, 2);
+    assert_eq!(logs[0].retries, 1);
+    assert_eq!(logs[0].status, Some(200));
+    assert_eq!(logs[0].error_code.as_deref(), Some("overloaded_error"));
 }
 

@@ -402,6 +402,133 @@ impl Database {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Atomically inserts a request log together with its attempt logs and plugin executions
+    /// inside a single SQLite transaction.
+    pub fn insert_request_trace_batch(
+        &self,
+        req: &RequestLogRow,
+        attempts: &[AttemptLogRow],
+        execs: &[PluginExecutionRow],
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .with_context(|| format!("failed to begin trace transaction for request {}", req.id))?;
+
+        let req_created_at = normalize_utc_timestamp(&req.created_at);
+        tx.execute(
+            "INSERT INTO request_logs (
+                id, created_at, site_id, protocol, method, path,
+                status, response_status, duration_ms, attempts, retries,
+                rate_limit_kind, session_id, session_title,
+                error_code, error_type, diagnostics_json, replay_payload_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18
+            )",
+            params![
+                req.id,
+                req_created_at,
+                req.site_id,
+                req.protocol,
+                req.method,
+                req.path,
+                req.status.map(i64::from),
+                req.response_status,
+                req.duration_ms,
+                i64::from(req.attempts),
+                i64::from(req.retries),
+                req.rate_limit_kind,
+                req.session_id,
+                req.session_title,
+                req.error_code,
+                req.error_type,
+                req.diagnostics_json,
+                req.replay_payload_json,
+            ],
+        )
+        .with_context(|| format!("failed to insert request_log {}", req.id))?;
+
+        if !attempts.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO attempt_logs (
+                        request_id, attempt, started_at, duration_ms,
+                        connection_phase, reused_socket, upstream_response_received,
+                        upstream_status, last_upstream_event, last_upstream_event_age_ms,
+                        retry_reason, retry_delay_ms, stop_reason, error_code
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4,
+                        ?5, ?6, ?7,
+                        ?8, ?9, ?10,
+                        ?11, ?12, ?13, ?14
+                    )",
+                )
+                .context("failed to prepare attempt_logs batch insert")?;
+
+            for row in attempts {
+                let started_at = normalize_utc_timestamp(&row.started_at);
+                stmt.execute(params![
+                    row.request_id,
+                    i64::from(row.attempt),
+                    started_at,
+                    row.duration_ms,
+                    row.connection_phase,
+                    row.reused_socket.map(i64::from),
+                    i64::from(row.upstream_response_received),
+                    row.upstream_status.map(i64::from),
+                    row.last_upstream_event,
+                    row.last_upstream_event_age_ms,
+                    row.retry_reason,
+                    row.retry_delay_ms,
+                    row.stop_reason,
+                    row.error_code,
+                ])
+                .with_context(|| {
+                    format!(
+                        "failed to insert attempt_log for request {} attempt {}",
+                        row.request_id, row.attempt
+                    )
+                })?;
+            }
+        }
+
+        if !execs.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO plugin_executions (
+                        request_id, plugin_id, hook, duration_ms, action, error, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .context("failed to prepare plugin_executions batch insert")?;
+
+            for row in execs {
+                let created_at = normalize_utc_timestamp(&row.created_at);
+                stmt.execute(params![
+                    row.request_id,
+                    row.plugin_id,
+                    row.hook,
+                    row.duration_ms,
+                    row.action,
+                    row.error,
+                    created_at,
+                ])
+                .with_context(|| {
+                    format!(
+                        "failed to insert plugin_execution for request {} plugin {}",
+                        row.request_id, row.plugin_id
+                    )
+                })?;
+            }
+        }
+
+        tx.commit()
+            .with_context(|| format!("failed to commit trace transaction for request {}", req.id))?;
+        Ok(())
+    }
+
     /// Queries `request_logs` matching `filter`, ordered newest first.
     pub fn query_logs(&self, filter: &LogQueryFilter) -> Result<Vec<RequestLogRow>> {
         let conn = self.lock_conn()?;

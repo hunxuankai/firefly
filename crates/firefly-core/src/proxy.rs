@@ -12,7 +12,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder};
+use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -49,10 +49,16 @@ use crate::sse::{SseFrame, SseFrameParser};
 
 /// Maximum bytes buffered in the pre-output SSE probe window before committing to the client.
 const SSE_PROBE_LIMIT: usize = 64 * 1024;
-/// Maximum bytes buffered for non-SSE upstream responses.
+/// Maximum bytes buffered inside [`SseFrameParser`] without a frame delimiter.
+const MAX_SSE_FRAME_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes buffered for non-SSE upstream responses before downgrading to streaming passthrough.
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-/// Capacity of the channel feeding SSE response chunks to the client.
+/// Capacity of the channel feeding streaming response chunks to the client.
 const SSE_CHANNEL_CAPACITY: usize = 64;
+/// Maximum number of plugin execution telemetry rows retained per request.
+const MAX_PLUGIN_EXEC_ROWS_PER_REQUEST: usize = 200;
+/// Maximum number of attempt log rows retained per request (preserving first + most recent).
+const MAX_ATTEMPT_LOGS_PER_REQUEST: usize = 100;
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -68,10 +74,21 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
 const SENSITIVE_LOG_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
+    "api-key",
     "x-goog-api-key",
     "proxy-authorization",
     "cookie",
     "set-cookie",
+];
+
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "access_token",
+    "token",
+    "auth",
+    "secret",
 ];
 
 // ============================================================================
@@ -501,6 +518,14 @@ struct FinalizeMeta {
     error_type: Option<String>,
 }
 
+#[derive(Debug, Default, Clone)]
+struct FailMeta {
+    stop_reason: Option<String>,
+    rate_limit_kind: Option<String>,
+    error_code: Option<String>,
+    error_type: Option<String>,
+}
+
 async fn run_proxy_job(mut job: ProxyJob) {
     let mut effective_path = job.upstream_path.clone();
     let mut effective_query = job.query.clone();
@@ -672,6 +697,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
     let (default_hb_ms, default_idle_ms) = job.state.dispatcher.site_timeouts(&job.site);
     let mut heartbeat_ms = default_hb_ms;
     let mut idle_timeout_ms = default_idle_ms;
+    let mut next_heartbeat_at: Option<tokio::time::Instant> = None;
 
     let mut attempt: u32 = 0;
     let mut bucket_retries: HashMap<String, u32> = HashMap::new();
@@ -680,6 +706,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
     let mut output_committed = false;
     let mut heartbeat_opened = false;
     let mut sse_tx: Option<mpsc::Sender<Result<Bytes, std::io::Error>>> = None;
+    let mut passthrough_tx: Option<mpsc::Sender<Result<Bytes, std::io::Error>>> = None;
 
     let mut final_status: Option<u16> = None;
     let mut final_response_status: Option<String> = None;
@@ -700,6 +727,9 @@ async fn run_proxy_job(mut job: ProxyJob) {
 
     loop {
         if job.cancel.is_cancelled() {
+            if sse_tx.is_some() {
+                final_status = Some(StatusCode::OK.as_u16());
+            }
             final_error_code = Some("client_disconnected".into());
             final_response_status = Some("cancelled".into());
             break;
@@ -763,6 +793,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
             idle_timeout_ms,
             heartbeat_ms,
             heartbeat_opened,
+            &mut next_heartbeat_at,
             &sse_tx,
             protocol,
             &effective_path,
@@ -771,23 +802,29 @@ async fn run_proxy_job(mut job: ProxyJob) {
 
         let upstream_resp = match send_outcome {
             SendOutcome::Cancelled => {
-                attempts_log.push(AttemptLogRow {
-                    id: None,
-                    request_id: job.request_id.clone(),
-                    attempt,
-                    started_at: attempt_started_at,
-                    duration_ms: elapsed_ms(attempt_instant) as i64,
-                    connection_phase: Some("connecting".into()),
-                    reused_socket: None,
-                    upstream_response_received: false,
-                    upstream_status: None,
-                    last_upstream_event: None,
-                    last_upstream_event_age_ms: None,
-                    retry_reason: None,
-                    retry_delay_ms: None,
-                    stop_reason: Some("client_disconnected".into()),
-                    error_code: Some("client_disconnected".into()),
-                });
+                push_attempt_log(
+                    &mut attempts_log,
+                    AttemptLogRow {
+                        id: None,
+                        request_id: job.request_id.clone(),
+                        attempt,
+                        started_at: attempt_started_at,
+                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                        connection_phase: Some("connecting".into()),
+                        reused_socket: None,
+                        upstream_response_received: false,
+                        upstream_status: None,
+                        last_upstream_event: None,
+                        last_upstream_event_age_ms: None,
+                        retry_reason: None,
+                        retry_delay_ms: None,
+                        stop_reason: Some("client_disconnected".into()),
+                        error_code: Some("client_disconnected".into()),
+                    },
+                );
+                if sse_tx.is_some() {
+                    final_status = Some(StatusCode::OK.as_u16());
+                }
                 final_error_code = Some("client_disconnected".into());
                 final_response_status = Some("cancelled".into());
                 break;
@@ -814,6 +851,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
                     output_committed,
                     has_response_output: output_committed,
                 };
+                let mut fail_meta: Option<FailMeta> = None;
                 if job.retry_allowed && !output_committed {
                     let decision = job.state.dispatcher.classify_attempt(&ctx, &failure).await;
                     record_plugin_executions(
@@ -821,88 +859,131 @@ async fn run_proxy_job(mut job: ProxyJob) {
                         decision.executions,
                         &mut plugin_exec_rows,
                     );
-                    if let Some(retry_plan) = try_consume_retry_budget(
-                        decision.value,
-                        &mut bucket_retries,
-                        &mut total_retries,
-                        &mut heartbeat_ms,
-                        &mut idle_timeout_ms,
-                    ) {
-                        attempts_log.push(AttemptLogRow {
-                            id: None,
-                            request_id: job.request_id.clone(),
-                            attempt,
-                            started_at: attempt_started_at,
-                            duration_ms: elapsed_ms(attempt_instant) as i64,
-                            connection_phase: Some("waiting_headers".into()),
-                            reused_socket: None,
-                            upstream_response_received: false,
-                            upstream_status: None,
-                            last_upstream_event: None,
-                            last_upstream_event_age_ms: None,
-                            retry_reason: Some(retry_plan.reason.clone()),
-                            retry_delay_ms: Some(retry_plan.delay_ms as i64),
-                            stop_reason: None,
-                            error_code: Some("upstream_idle_timeout".into()),
-                        });
-                        if let Some(rl) = &retry_plan.rate_limit_kind {
-                            final_rate_limit_kind = Some(rl.clone());
+                    match decision.value {
+                        AttemptDecision::Fail {
+                            stop_reason,
+                            rate_limit_kind,
+                            error_code,
+                            error_type,
+                        } => {
+                            fail_meta = Some(FailMeta {
+                                stop_reason,
+                                rate_limit_kind,
+                                error_code,
+                                error_type,
+                            });
                         }
-                        let wait = wait_before_retry(
-                            &mut job,
-                            &retry_plan,
-                            total_retries,
-                            wants_sse,
-                            heartbeat_ms,
-                            protocol,
-                            &effective_path,
-                            &mut heartbeat_opened,
-                            &mut sse_tx,
-                        )
-                        .await;
-                        if matches!(wait, WaitOutcome::Cancelled) {
-                            final_error_code = Some("client_disconnected".into());
-                            final_response_status = Some("cancelled".into());
-                            break;
+                        other => {
+                            if let Some(retry_plan) = try_consume_retry_budget(
+                                other,
+                                &mut bucket_retries,
+                                &mut total_retries,
+                                &mut heartbeat_ms,
+                                &mut idle_timeout_ms,
+                                &mut next_heartbeat_at,
+                            ) {
+                                push_attempt_log(
+                                    &mut attempts_log,
+                                    AttemptLogRow {
+                                        id: None,
+                                        request_id: job.request_id.clone(),
+                                        attempt,
+                                        started_at: attempt_started_at,
+                                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                                        connection_phase: Some("waiting_headers".into()),
+                                        reused_socket: None,
+                                        upstream_response_received: false,
+                                        upstream_status: None,
+                                        last_upstream_event: None,
+                                        last_upstream_event_age_ms: None,
+                                        retry_reason: Some(retry_plan.reason.clone()),
+                                        retry_delay_ms: Some(retry_plan.delay_ms as i64),
+                                        stop_reason: None,
+                                        error_code: Some("upstream_idle_timeout".into()),
+                                    },
+                                );
+                                if let Some(rl) = &retry_plan.rate_limit_kind {
+                                    final_rate_limit_kind = Some(rl.clone());
+                                }
+                                let wait = wait_before_retry(
+                                    &mut job,
+                                    &retry_plan,
+                                    total_retries,
+                                    wants_sse,
+                                    heartbeat_ms,
+                                    &mut next_heartbeat_at,
+                                    protocol,
+                                    &effective_path,
+                                    &mut heartbeat_opened,
+                                    &mut sse_tx,
+                                )
+                                .await;
+                                if matches!(wait, WaitOutcome::Cancelled) {
+                                    if sse_tx.is_some() {
+                                        final_status = Some(StatusCode::OK.as_u16());
+                                    }
+                                    final_error_code = Some("client_disconnected".into());
+                                    final_response_status = Some("cancelled".into());
+                                    break;
+                                }
+                                continue;
+                            }
                         }
-                        continue;
                     }
                 }
 
-                attempts_log.push(AttemptLogRow {
-                    id: None,
-                    request_id: job.request_id.clone(),
-                    attempt,
-                    started_at: attempt_started_at,
-                    duration_ms: elapsed_ms(attempt_instant) as i64,
-                    connection_phase: Some("waiting_headers".into()),
-                    reused_socket: None,
-                    upstream_response_received: false,
-                    upstream_status: None,
-                    last_upstream_event: None,
-                    last_upstream_event_age_ms: None,
-                    retry_reason: None,
-                    retry_delay_ms: None,
+                let FailMeta {
+                    stop_reason,
+                    rate_limit_kind: rl_kind,
+                    error_code: custom_err_code,
+                    error_type: custom_err_type,
+                } = fail_meta.unwrap_or_else(|| FailMeta {
                     stop_reason: Some("upstream_idle_timeout".into()),
+                    rate_limit_kind: None,
                     error_code: Some("upstream_idle_timeout".into()),
+                    error_type: Some("timeout".into()),
                 });
-                final_error_code = Some("upstream_idle_timeout".into());
-                final_error_type = Some("timeout".into());
+                let eff_code = custom_err_code
+                    .clone()
+                    .unwrap_or_else(|| "upstream_idle_timeout".into());
+                push_attempt_log(
+                    &mut attempts_log,
+                    AttemptLogRow {
+                        id: None,
+                        request_id: job.request_id.clone(),
+                        attempt,
+                        started_at: attempt_started_at,
+                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                        connection_phase: Some("waiting_headers".into()),
+                        reused_socket: None,
+                        upstream_response_received: false,
+                        upstream_status: None,
+                        last_upstream_event: None,
+                        last_upstream_event_age_ms: None,
+                        retry_reason: None,
+                        retry_delay_ms: None,
+                        stop_reason: stop_reason.or_else(|| Some("upstream_idle_timeout".into())),
+                        error_code: Some(eff_code.clone()),
+                    },
+                );
+                final_rate_limit_kind = rl_kind.or(final_rate_limit_kind);
+                final_error_code = Some(eff_code.clone());
+                final_error_type = custom_err_type.or(Some("timeout".into()));
                 final_response_status = Some("timeout".into());
                 if let Some(tx) = &sse_tx {
                     final_status = Some(StatusCode::OK.as_u16());
                     let frame = terminal_sse_error_frame(
                         protocol,
                         &effective_path,
-                        "upstream_idle_timeout",
+                        &eff_code,
                         "Upstream timed out before sending response headers",
                     );
-                    let _ = tx.send(Ok(frame)).await;
+                    let _ = send_sse_chunk(tx, frame, &job.cancel).await;
                 } else {
                     final_status = Some(StatusCode::GATEWAY_TIMEOUT.as_u16());
                     pending_response = Some(json_error_response(
                         StatusCode::GATEWAY_TIMEOUT,
-                        "upstream_idle_timeout",
+                        &eff_code,
                         "Upstream timed out before sending response headers",
                     ));
                 }
@@ -933,13 +1014,6 @@ async fn run_proxy_job(mut job: ProxyJob) {
                     has_response_output: output_committed,
                 };
 
-                struct FailMeta {
-                    stop_reason: Option<String>,
-                    rate_limit_kind: Option<String>,
-                    error_code: Option<String>,
-                    error_type: Option<String>,
-                }
-
                 let mut fail_meta: Option<FailMeta> = None;
                 if job.retry_allowed && !output_committed {
                     let decision = job.state.dispatcher.classify_attempt(&ctx, &failure).await;
@@ -969,25 +1043,31 @@ async fn run_proxy_job(mut job: ProxyJob) {
                                 &mut total_retries,
                                 &mut heartbeat_ms,
                                 &mut idle_timeout_ms,
+                                &mut next_heartbeat_at,
                             ) {
-                                consecutive_connect_retries += 1;
-                                attempts_log.push(AttemptLogRow {
-                                    id: None,
-                                    request_id: job.request_id.clone(),
-                                    attempt,
-                                    started_at: attempt_started_at,
-                                    duration_ms: elapsed_ms(attempt_instant) as i64,
-                                    connection_phase: Some("connecting".into()),
-                                    reused_socket: None,
-                                    upstream_response_received: false,
-                                    upstream_status: None,
-                                    last_upstream_event: None,
-                                    last_upstream_event_age_ms: None,
-                                    retry_reason: Some(retry_plan.reason.clone()),
-                                    retry_delay_ms: Some(retry_plan.delay_ms as i64),
-                                    stop_reason: None,
-                                    error_code: Some(err_code),
-                                });
+                                if is_pre_connect {
+                                    consecutive_connect_retries += 1;
+                                }
+                                push_attempt_log(
+                                    &mut attempts_log,
+                                    AttemptLogRow {
+                                        id: None,
+                                        request_id: job.request_id.clone(),
+                                        attempt,
+                                        started_at: attempt_started_at,
+                                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                                        connection_phase: Some("connecting".into()),
+                                        reused_socket: None,
+                                        upstream_response_received: false,
+                                        upstream_status: None,
+                                        last_upstream_event: None,
+                                        last_upstream_event_age_ms: None,
+                                        retry_reason: Some(retry_plan.reason.clone()),
+                                        retry_delay_ms: Some(retry_plan.delay_ms as i64),
+                                        stop_reason: None,
+                                        error_code: Some(err_code),
+                                    },
+                                );
                                 if let Some(rl) = &retry_plan.rate_limit_kind {
                                     final_rate_limit_kind = Some(rl.clone());
                                 }
@@ -997,6 +1077,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
                                     total_retries,
                                     wants_sse,
                                     heartbeat_ms,
+                                    &mut next_heartbeat_at,
                                     protocol,
                                     &effective_path,
                                     &mut heartbeat_opened,
@@ -1004,6 +1085,9 @@ async fn run_proxy_job(mut job: ProxyJob) {
                                 )
                                 .await;
                                 if matches!(wait, WaitOutcome::Cancelled) {
+                                    if sse_tx.is_some() {
+                                        final_status = Some(StatusCode::OK.as_u16());
+                                    }
                                     final_error_code = Some("client_disconnected".into());
                                     final_response_status = Some("cancelled".into());
                                     break;
@@ -1025,23 +1109,26 @@ async fn run_proxy_job(mut job: ProxyJob) {
                     error_code: Some(err_code.clone()),
                     error_type: Some("connect_error".into()),
                 });
-                attempts_log.push(AttemptLogRow {
-                    id: None,
-                    request_id: job.request_id.clone(),
-                    attempt,
-                    started_at: attempt_started_at,
-                    duration_ms: elapsed_ms(attempt_instant) as i64,
-                    connection_phase: Some("connecting".into()),
-                    reused_socket: None,
-                    upstream_response_received: false,
-                    upstream_status: None,
-                    last_upstream_event: None,
-                    last_upstream_event_age_ms: None,
-                    retry_reason: None,
-                    retry_delay_ms: None,
-                    stop_reason,
-                    error_code: custom_err_code.clone().or(Some(err_code.clone())),
-                });
+                push_attempt_log(
+                    &mut attempts_log,
+                    AttemptLogRow {
+                        id: None,
+                        request_id: job.request_id.clone(),
+                        attempt,
+                        started_at: attempt_started_at,
+                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                        connection_phase: Some("connecting".into()),
+                        reused_socket: None,
+                        upstream_response_received: false,
+                        upstream_status: None,
+                        last_upstream_event: None,
+                        last_upstream_event_age_ms: None,
+                        retry_reason: None,
+                        retry_delay_ms: None,
+                        stop_reason: stop_reason.or_else(|| Some(err_code.clone())),
+                        error_code: custom_err_code.clone().or(Some(err_code.clone())),
+                    },
+                );
 
                 let status_code = if err.is_timeout() {
                     StatusCode::GATEWAY_TIMEOUT
@@ -1061,7 +1148,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
                         final_error_code.as_deref().unwrap_or("upstream_connect_error"),
                         &msg,
                     );
-                    let _ = tx.send(Ok(frame)).await;
+                    let _ = send_sse_chunk(tx, frame, &job.cancel).await;
                 } else {
                     final_status = Some(status_code.as_u16());
                     pending_response = Some(json_error_response(
@@ -1084,17 +1171,12 @@ async fn run_proxy_job(mut job: ProxyJob) {
             .get(http::header::CONTENT_ENCODING)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_ascii_lowercase());
-        let content_type = raw_resp_headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
 
         let (mut decoded_stream, was_decompressed) =
             decompress_response_stream(upstream_resp, content_encoding.as_deref());
 
-        let mut resp_headers_map = clean_response_headers(&raw_resp_headers, was_decompressed);
+        let mut cleaned_resp_headers = clean_response_headers(&raw_resp_headers, was_decompressed);
+        let mut resp_headers_map = header_map_to_lowercase_map(&cleaned_resp_headers);
 
         // Execute `on_response_headers` hook.
         let hdr_ctx = make_hook_ctx(
@@ -1117,7 +1199,14 @@ async fn run_proxy_job(mut job: ProxyJob) {
             ResponseHeadersAction::Pass => {}
             ResponseHeadersAction::ModifyHeaders(overrides) => {
                 for (k, v) in overrides {
-                    resp_headers_map.insert(k.to_ascii_lowercase(), v);
+                    let lower = k.to_ascii_lowercase();
+                    if let (Ok(name), Ok(val)) = (
+                        HeaderName::from_bytes(lower.as_bytes()),
+                        HeaderValue::from_str(&v),
+                    ) {
+                        cleaned_resp_headers.insert(name, val);
+                    }
+                    resp_headers_map.insert(lower, v);
                 }
             }
             ResponseHeadersAction::ProtocolError {
@@ -1125,23 +1214,26 @@ async fn run_proxy_job(mut job: ProxyJob) {
                 code,
                 message,
             } => {
-                attempts_log.push(AttemptLogRow {
-                    id: None,
-                    request_id: job.request_id.clone(),
-                    attempt,
-                    started_at: attempt_started_at,
-                    duration_ms: elapsed_ms(attempt_instant) as i64,
-                    connection_phase: Some("headers".into()),
-                    reused_socket: None,
-                    upstream_response_received: true,
-                    upstream_status: Some(status),
-                    last_upstream_event: None,
-                    last_upstream_event_age_ms: None,
-                    retry_reason: None,
-                    retry_delay_ms: None,
-                    stop_reason: Some("protocol_error".into()),
-                    error_code: Some(code.clone()),
-                });
+                push_attempt_log(
+                    &mut attempts_log,
+                    AttemptLogRow {
+                        id: None,
+                        request_id: job.request_id.clone(),
+                        attempt,
+                        started_at: attempt_started_at,
+                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                        connection_phase: Some("headers".into()),
+                        reused_socket: None,
+                        upstream_response_received: true,
+                        upstream_status: Some(status),
+                        last_upstream_event: None,
+                        last_upstream_event_age_ms: None,
+                        retry_reason: None,
+                        retry_delay_ms: None,
+                        stop_reason: Some("protocol_error".into()),
+                        error_code: Some(code.clone()),
+                    },
+                );
                 final_error_code = Some(code.clone());
                 final_error_type = Some("protocol_error".into());
                 final_response_status = Some("error".into());
@@ -1153,7 +1245,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
                         &code,
                         &message,
                     );
-                    let _ = tx.send(Ok(frame)).await;
+                    let _ = send_sse_chunk(tx, frame, &job.cancel).await;
                 } else {
                     let st = StatusCode::from_u16(err_status).unwrap_or(StatusCode::BAD_GATEWAY);
                     final_status = Some(st.as_u16());
@@ -1162,6 +1254,16 @@ async fn run_proxy_job(mut job: ProxyJob) {
                 break;
             }
         }
+
+        // Re-evaluate content-type & SSE detection AFTER `on_response_headers` so
+        // `ModifyHeaders` rewriting `content-type` takes effect.
+        let content_type = resp_headers_map
+            .get("content-type")
+            .cloned()
+            .unwrap_or_default();
+        let is_sse = content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream");
 
         // Branch 1: Streaming SSE response (with 64 KiB pre-output probe window).
         if is_sse && status < 400 {
@@ -1180,6 +1282,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
                 &mut job,
                 &mut decoded_stream,
                 status,
+                &cleaned_resp_headers,
                 &resp_headers_map,
                 protocol,
                 &effective_path,
@@ -1190,6 +1293,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
                 consecutive_connect_retries,
                 heartbeat_ms,
                 idle_timeout_ms,
+                &mut next_heartbeat_at,
                 &mut output_committed,
                 &mut heartbeat_opened,
                 &mut sse_tx,
@@ -1201,31 +1305,44 @@ async fn run_proxy_job(mut job: ProxyJob) {
                 SseAttemptOutcome::Finished {
                     last_event,
                     last_event_age_ms,
+                    response_status,
+                    stop_reason,
+                    rate_limit_kind,
                     error_code,
                     error_type,
                 } => {
-                    attempts_log.push(AttemptLogRow {
-                        id: None,
-                        request_id: job.request_id.clone(),
-                        attempt,
-                        started_at: attempt_started_at,
-                        duration_ms: elapsed_ms(attempt_instant) as i64,
-                        connection_phase: Some("streaming".into()),
-                        reused_socket: None,
-                        upstream_response_received: true,
-                        upstream_status: Some(status),
-                        last_upstream_event: last_event,
-                        last_upstream_event_age_ms: last_event_age_ms,
-                        retry_reason: None,
-                        retry_delay_ms: None,
-                        stop_reason: error_code.clone(),
-                        error_code: error_code.clone(),
-                    });
-                    final_status = Some(status);
-                    final_response_status = Some(if error_code.is_some() {
-                        "stream_error".into()
+                    push_attempt_log(
+                        &mut attempts_log,
+                        AttemptLogRow {
+                            id: None,
+                            request_id: job.request_id.clone(),
+                            attempt,
+                            started_at: attempt_started_at,
+                            duration_ms: elapsed_ms(attempt_instant) as i64,
+                            connection_phase: Some("streaming".into()),
+                            reused_socket: None,
+                            upstream_response_received: true,
+                            upstream_status: Some(status),
+                            last_upstream_event: last_event,
+                            last_upstream_event_age_ms: last_event_age_ms,
+                            retry_reason: None,
+                            retry_delay_ms: None,
+                            stop_reason: stop_reason.or_else(|| error_code.clone()),
+                            error_code: error_code.clone(),
+                        },
+                    );
+                    final_status = Some(if sse_tx.is_some() {
+                        StatusCode::OK.as_u16()
                     } else {
-                        "completed".into()
+                        status
+                    });
+                    final_rate_limit_kind = rate_limit_kind.or(final_rate_limit_kind);
+                    final_response_status = response_status.or_else(|| {
+                        Some(if error_code.is_some() {
+                            "stream_error".into()
+                        } else {
+                            "completed".into()
+                        })
                     });
                     final_error_code = error_code;
                     final_error_type = error_type;
@@ -1233,9 +1350,11 @@ async fn run_proxy_job(mut job: ProxyJob) {
                 }
                 SseAttemptOutcome::RetryRequested {
                     decision,
+                    probe_frames,
                     last_event,
                     last_event_age_ms,
                     error_code,
+                    error_type,
                 } => {
                     if let Some(retry_plan) = try_consume_retry_budget(
                         decision,
@@ -1243,8 +1362,61 @@ async fn run_proxy_job(mut job: ProxyJob) {
                         &mut total_retries,
                         &mut heartbeat_ms,
                         &mut idle_timeout_ms,
+                        &mut next_heartbeat_at,
                     ) {
-                        attempts_log.push(AttemptLogRow {
+                        // Retry budget confirmed -> discard buffered probe frames so failed attempt never leaks.
+                        drop(probe_frames);
+                        push_attempt_log(
+                            &mut attempts_log,
+                            AttemptLogRow {
+                                id: None,
+                                request_id: job.request_id.clone(),
+                                attempt,
+                                started_at: attempt_started_at,
+                                duration_ms: elapsed_ms(attempt_instant) as i64,
+                                connection_phase: Some("sse_probe".into()),
+                                reused_socket: None,
+                                upstream_response_received: true,
+                                upstream_status: Some(status),
+                                last_upstream_event: last_event,
+                                last_upstream_event_age_ms: last_event_age_ms,
+                                retry_reason: Some(retry_plan.reason.clone()),
+                                retry_delay_ms: Some(retry_plan.delay_ms as i64),
+                                stop_reason: None,
+                                error_code,
+                            },
+                        );
+                        if let Some(rl) = &retry_plan.rate_limit_kind {
+                            final_rate_limit_kind = Some(rl.clone());
+                        }
+                        let wait = wait_before_retry(
+                            &mut job,
+                            &retry_plan,
+                            total_retries,
+                            wants_sse,
+                            heartbeat_ms,
+                            &mut next_heartbeat_at,
+                            protocol,
+                            &effective_path,
+                            &mut heartbeat_opened,
+                            &mut sse_tx,
+                        )
+                        .await;
+                        if matches!(wait, WaitOutcome::Cancelled) {
+                            if sse_tx.is_some() {
+                                final_status = Some(StatusCode::OK.as_u16());
+                            }
+                            final_error_code = Some("client_disconnected".into());
+                            final_response_status = Some("cancelled".into());
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // Retry budget exhausted while in probe.
+                    push_attempt_log(
+                        &mut attempts_log,
+                        AttemptLogRow {
                             id: None,
                             request_id: job.request_id.clone(),
                             attempt,
@@ -1256,114 +1428,121 @@ async fn run_proxy_job(mut job: ProxyJob) {
                             upstream_status: Some(status),
                             last_upstream_event: last_event,
                             last_upstream_event_age_ms: last_event_age_ms,
-                            retry_reason: Some(retry_plan.reason.clone()),
-                            retry_delay_ms: Some(retry_plan.delay_ms as i64),
-                            stop_reason: None,
-                            error_code,
-                        });
-                        if let Some(rl) = &retry_plan.rate_limit_kind {
-                            final_rate_limit_kind = Some(rl.clone());
-                        }
-                        let wait = wait_before_retry(
-                            &mut job,
-                            &retry_plan,
-                            total_retries,
-                            wants_sse,
-                            heartbeat_ms,
-                            protocol,
-                            &effective_path,
-                            &mut heartbeat_opened,
-                            &mut sse_tx,
-                        )
-                        .await;
-                        if matches!(wait, WaitOutcome::Cancelled) {
-                            final_error_code = Some("client_disconnected".into());
-                            final_response_status = Some("cancelled".into());
-                            break;
-                        }
-                        continue;
-                    }
-
-                    // Retry budget exhausted while in probe -> send terminal error.
-                    attempts_log.push(AttemptLogRow {
-                        id: None,
-                        request_id: job.request_id.clone(),
-                        attempt,
-                        started_at: attempt_started_at,
-                        duration_ms: elapsed_ms(attempt_instant) as i64,
-                        connection_phase: Some("sse_probe".into()),
-                        reused_socket: None,
-                        upstream_response_received: true,
-                        upstream_status: Some(status),
-                        last_upstream_event: last_event,
-                        last_upstream_event_age_ms: last_event_age_ms,
-                        retry_reason: None,
-                        retry_delay_ms: None,
-                        stop_reason: Some("retry_budget_exhausted".into()),
-                        error_code: error_code.clone(),
-                    });
+                            retry_reason: None,
+                            retry_delay_ms: None,
+                            stop_reason: Some("retry_budget_exhausted".into()),
+                            error_code: error_code.clone(),
+                        },
+                    );
                     let code = error_code.unwrap_or_else(|| "sse_probe_error".into());
                     final_error_code = Some(code.clone());
-                    final_response_status = Some("error".into());
-                    if let Some(tx) = &sse_tx {
-                        final_status = Some(StatusCode::OK.as_u16());
-                        let frame = terminal_sse_error_frame(
-                            protocol,
-                            &effective_path,
-                            &code,
-                            "Upstream SSE error and retry budget exhausted",
+                    final_error_type = error_type;
+
+                    if probe_frames.iter().any(SseFrame::is_error_frame) {
+                        // Preserve and forward the real upstream SSE error frame(s) through `on_sse_event`!
+                        ensure_sse_open(
+                            &mut job.response_tx,
+                            &mut sse_tx,
+                            status,
+                            &cleaned_resp_headers,
+                            &job.cancel,
                         );
-                        let _ = tx.send(Ok(frame)).await;
+                        final_status = Some(StatusCode::OK.as_u16());
+                        final_response_status = Some("failed".into());
+                        for buffered in &probe_frames {
+                            if !emit_sse_frame(
+                                &mut job,
+                                protocol,
+                                &effective_path,
+                                &effective_query,
+                                attempt,
+                                &bucket_retries,
+                                total_retries,
+                                buffered,
+                                heartbeat_opened,
+                                &sse_tx,
+                                &mut plugin_exec_rows,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
                     } else {
-                        final_status = Some(StatusCode::BAD_GATEWAY.as_u16());
-                        pending_response = Some(json_error_response(
-                            StatusCode::BAD_GATEWAY,
-                            &code,
-                            "Upstream SSE error and retry budget exhausted",
-                        ));
+                        final_response_status = Some("error".into());
+                        if let Some(tx) = &sse_tx {
+                            final_status = Some(StatusCode::OK.as_u16());
+                            let frame = terminal_sse_error_frame(
+                                protocol,
+                                &effective_path,
+                                &code,
+                                "Upstream SSE error and retry budget exhausted",
+                            );
+                            let _ = send_sse_chunk(tx, frame, &job.cancel).await;
+                        } else {
+                            let err_status = if code == "upstream_idle_timeout" {
+                                StatusCode::GATEWAY_TIMEOUT
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            };
+                            final_status = Some(err_status.as_u16());
+                            pending_response = Some(json_error_response(
+                                err_status,
+                                &code,
+                                "Upstream SSE error and retry budget exhausted",
+                            ));
+                        }
                     }
                     break;
                 }
-                SseAttemptOutcome::IdleTimeoutPreCommit {
+                SseAttemptOutcome::PreCommitError {
+                    status_code,
                     last_event,
                     last_event_age_ms,
+                    response_status,
+                    stop_reason,
+                    rate_limit_kind,
+                    error_code,
+                    error_type,
+                    message,
                 } => {
-                    attempts_log.push(AttemptLogRow {
-                        id: None,
-                        request_id: job.request_id.clone(),
-                        attempt,
-                        started_at: attempt_started_at,
-                        duration_ms: elapsed_ms(attempt_instant) as i64,
-                        connection_phase: Some("sse_probe".into()),
-                        reused_socket: None,
-                        upstream_response_received: true,
-                        upstream_status: Some(status),
-                        last_upstream_event: last_event,
-                        last_upstream_event_age_ms: last_event_age_ms,
-                        retry_reason: None,
-                        retry_delay_ms: None,
-                        stop_reason: Some("upstream_idle_timeout".into()),
-                        error_code: Some("upstream_idle_timeout".into()),
-                    });
-                    final_error_code = Some("upstream_idle_timeout".into());
-                    final_error_type = Some("timeout".into());
-                    final_response_status = Some("timeout".into());
+                    let eff_code = error_code.unwrap_or_else(|| "upstream_sse_error".into());
+                    push_attempt_log(
+                        &mut attempts_log,
+                        AttemptLogRow {
+                            id: None,
+                            request_id: job.request_id.clone(),
+                            attempt,
+                            started_at: attempt_started_at,
+                            duration_ms: elapsed_ms(attempt_instant) as i64,
+                            connection_phase: Some("sse_probe".into()),
+                            reused_socket: None,
+                            upstream_response_received: true,
+                            upstream_status: Some(status),
+                            last_upstream_event: last_event,
+                            last_upstream_event_age_ms: last_event_age_ms,
+                            retry_reason: None,
+                            retry_delay_ms: None,
+                            stop_reason: stop_reason.or_else(|| Some(eff_code.clone())),
+                            error_code: Some(eff_code.clone()),
+                        },
+                    );
+                    final_rate_limit_kind = rate_limit_kind.or(final_rate_limit_kind);
+                    final_error_code = Some(eff_code.clone());
+                    final_error_type = error_type;
+                    final_response_status = Some(response_status);
                     if let Some(tx) = &sse_tx {
                         final_status = Some(StatusCode::OK.as_u16());
                         let frame = terminal_sse_error_frame(
                             protocol,
                             &effective_path,
-                            "upstream_idle_timeout",
-                            "Upstream stream went idle before producing output",
+                            &eff_code,
+                            &message,
                         );
-                        let _ = tx.send(Ok(frame)).await;
+                        let _ = send_sse_chunk(tx, frame, &job.cancel).await;
                     } else {
-                        final_status = Some(StatusCode::GATEWAY_TIMEOUT.as_u16());
-                        pending_response = Some(json_error_response(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "upstream_idle_timeout",
-                            "Upstream stream went idle before producing output",
-                        ));
+                        final_status = Some(status_code.as_u16());
+                        pending_response = Some(json_error_response(status_code, &eff_code, &message));
                     }
                     break;
                 }
@@ -1371,24 +1550,31 @@ async fn run_proxy_job(mut job: ProxyJob) {
                     last_event,
                     last_event_age_ms,
                 } => {
-                    attempts_log.push(AttemptLogRow {
-                        id: None,
-                        request_id: job.request_id.clone(),
-                        attempt,
-                        started_at: attempt_started_at,
-                        duration_ms: elapsed_ms(attempt_instant) as i64,
-                        connection_phase: Some("streaming".into()),
-                        reused_socket: None,
-                        upstream_response_received: true,
-                        upstream_status: Some(status),
-                        last_upstream_event: last_event,
-                        last_upstream_event_age_ms: last_event_age_ms,
-                        retry_reason: None,
-                        retry_delay_ms: None,
-                        stop_reason: Some("client_disconnected".into()),
-                        error_code: Some("client_disconnected".into()),
+                    push_attempt_log(
+                        &mut attempts_log,
+                        AttemptLogRow {
+                            id: None,
+                            request_id: job.request_id.clone(),
+                            attempt,
+                            started_at: attempt_started_at,
+                            duration_ms: elapsed_ms(attempt_instant) as i64,
+                            connection_phase: Some("streaming".into()),
+                            reused_socket: None,
+                            upstream_response_received: true,
+                            upstream_status: Some(status),
+                            last_upstream_event: last_event,
+                            last_upstream_event_age_ms: last_event_age_ms,
+                            retry_reason: None,
+                            retry_delay_ms: None,
+                            stop_reason: Some("client_disconnected".into()),
+                            error_code: Some("client_disconnected".into()),
+                        },
+                    );
+                    final_status = Some(if sse_tx.is_some() {
+                        StatusCode::OK.as_u16()
+                    } else {
+                        status
                     });
-                    final_status = Some(status);
                     final_error_code = Some("client_disconnected".into());
                     final_response_status = Some("cancelled".into());
                     break;
@@ -1397,118 +1583,468 @@ async fn run_proxy_job(mut job: ProxyJob) {
         }
 
         // Branch 2: Non-SSE response (or error HTTP status >= 400).
+        // If `status < 400` and declared Content-Length already exceeds MAX_BUFFERED_RESPONSE_BYTES
+        // (and SSE heartbeat is not open), immediately downgrade to streaming passthrough.
+        let declared_len = (!was_decompressed)
+            .then(|| {
+                resp_headers_map
+                    .get("content-length")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .flatten();
+
+        if status < 400
+            && sse_tx.is_none()
+            && declared_len.is_some_and(|len| len > MAX_BUFFERED_RESPONSE_BYTES)
+        {
+            let outcome = stream_non_sse_passthrough(
+                &mut job,
+                &mut decoded_stream,
+                status,
+                &cleaned_resp_headers,
+                was_decompressed,
+                idle_timeout_ms,
+                Bytes::new(),
+                Bytes::new(),
+                &mut passthrough_tx,
+            )
+            .await;
+            record_passthrough_outcome(
+                &job.request_id,
+                attempt,
+                attempt_started_at,
+                attempt_instant,
+                status,
+                outcome,
+                &mut attempts_log,
+                &mut final_status,
+                &mut final_response_status,
+                &mut final_error_code,
+                &mut final_error_type,
+            );
+            break;
+        }
+
         let read_outcome = read_buffered_response_body(
             &mut decoded_stream,
             &job.cancel,
             idle_timeout_ms,
             heartbeat_ms,
             heartbeat_opened,
+            &mut next_heartbeat_at,
             &sse_tx,
             protocol,
             &effective_path,
             MAX_BUFFERED_RESPONSE_BYTES,
+            status < 400,
         )
         .await;
 
         let body_bytes = match read_outcome {
-            BodyReadOutcome::Ok(bytes) => bytes,
+            BodyReadOutcome::Ok(bytes) | BodyReadOutcome::TruncatedError(bytes) => bytes,
+            BodyReadOutcome::ExceededLimit {
+                prefix,
+                overflow_chunk,
+            } => {
+                if let Some(tx) = &sse_tx {
+                    // SSE heartbeat already open while receiving oversized non-SSE 2xx payload:
+                    // stream chunks sequentially as SSE data events without unbounded buffering.
+                    let outcome = stream_oversized_body_over_open_sse(
+                        &mut decoded_stream,
+                        &job.cancel,
+                        idle_timeout_ms,
+                        prefix,
+                        overflow_chunk,
+                        tx,
+                    )
+                    .await;
+                    record_passthrough_outcome(
+                        &job.request_id,
+                        attempt,
+                        attempt_started_at,
+                        attempt_instant,
+                        status,
+                        outcome,
+                        &mut attempts_log,
+                        &mut final_status,
+                        &mut final_response_status,
+                        &mut final_error_code,
+                        &mut final_error_type,
+                    );
+                    final_status = Some(StatusCode::OK.as_u16());
+                } else {
+                    let outcome = stream_non_sse_passthrough(
+                        &mut job,
+                        &mut decoded_stream,
+                        status,
+                        &cleaned_resp_headers,
+                        true,
+                        idle_timeout_ms,
+                        prefix,
+                        overflow_chunk,
+                        &mut passthrough_tx,
+                    )
+                    .await;
+                    record_passthrough_outcome(
+                        &job.request_id,
+                        attempt,
+                        attempt_started_at,
+                        attempt_instant,
+                        status,
+                        outcome,
+                        &mut attempts_log,
+                        &mut final_status,
+                        &mut final_response_status,
+                        &mut final_error_code,
+                        &mut final_error_type,
+                    );
+                }
+                break;
+            }
             BodyReadOutcome::Cancelled => {
-                attempts_log.push(AttemptLogRow {
-                    id: None,
-                    request_id: job.request_id.clone(),
-                    attempt,
-                    started_at: attempt_started_at,
-                    duration_ms: elapsed_ms(attempt_instant) as i64,
-                    connection_phase: Some("response_body".into()),
-                    reused_socket: None,
-                    upstream_response_received: true,
-                    upstream_status: Some(status),
-                    last_upstream_event: None,
-                    last_upstream_event_age_ms: None,
-                    retry_reason: None,
-                    retry_delay_ms: None,
-                    stop_reason: Some("client_disconnected".into()),
-                    error_code: Some("client_disconnected".into()),
-                });
+                push_attempt_log(
+                    &mut attempts_log,
+                    AttemptLogRow {
+                        id: None,
+                        request_id: job.request_id.clone(),
+                        attempt,
+                        started_at: attempt_started_at,
+                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                        connection_phase: Some("response_body".into()),
+                        reused_socket: None,
+                        upstream_response_received: true,
+                        upstream_status: Some(status),
+                        last_upstream_event: None,
+                        last_upstream_event_age_ms: None,
+                        retry_reason: None,
+                        retry_delay_ms: None,
+                        stop_reason: Some("client_disconnected".into()),
+                        error_code: Some("client_disconnected".into()),
+                    },
+                );
+                if sse_tx.is_some() {
+                    final_status = Some(StatusCode::OK.as_u16());
+                }
                 final_error_code = Some("client_disconnected".into());
                 final_response_status = Some("cancelled".into());
                 break;
             }
             BodyReadOutcome::IdleTimeout => {
-                attempts_log.push(AttemptLogRow {
-                    id: None,
-                    request_id: job.request_id.clone(),
-                    attempt,
-                    started_at: attempt_started_at,
-                    duration_ms: elapsed_ms(attempt_instant) as i64,
-                    connection_phase: Some("response_body".into()),
-                    reused_socket: None,
-                    upstream_response_received: true,
-                    upstream_status: Some(status),
-                    last_upstream_event: None,
-                    last_upstream_event_age_ms: None,
-                    retry_reason: None,
-                    retry_delay_ms: None,
+                let mut fail_meta: Option<FailMeta> = None;
+                if job.retry_allowed && !output_committed {
+                    let ctx = make_hook_ctx(
+                        &job,
+                        protocol,
+                        &effective_path,
+                        &effective_query,
+                        attempt,
+                        &bucket_retries,
+                        total_retries,
+                    );
+                    let failure = AttemptFailureInput {
+                        stage: "idle_timeout".into(),
+                        status: Some(status),
+                        headers: resp_headers_map.clone(),
+                        body_text: None,
+                        sse_event: None,
+                        connect_error_code: Some("upstream_idle_timeout".into()),
+                        is_pre_connect: false,
+                        consecutive_connect_retries,
+                        output_committed,
+                        has_response_output: output_committed,
+                    };
+                    let decision = job.state.dispatcher.classify_attempt(&ctx, &failure).await;
+                    record_plugin_executions(
+                        &job.request_id,
+                        decision.executions,
+                        &mut plugin_exec_rows,
+                    );
+                    match decision.value {
+                        AttemptDecision::Fail {
+                            stop_reason,
+                            rate_limit_kind,
+                            error_code,
+                            error_type,
+                        } => {
+                            fail_meta = Some(FailMeta {
+                                stop_reason,
+                                rate_limit_kind,
+                                error_code,
+                                error_type,
+                            });
+                        }
+                        other => {
+                            if let Some(retry_plan) = try_consume_retry_budget(
+                                other,
+                                &mut bucket_retries,
+                                &mut total_retries,
+                                &mut heartbeat_ms,
+                                &mut idle_timeout_ms,
+                                &mut next_heartbeat_at,
+                            ) {
+                                push_attempt_log(
+                                    &mut attempts_log,
+                                    AttemptLogRow {
+                                        id: None,
+                                        request_id: job.request_id.clone(),
+                                        attempt,
+                                        started_at: attempt_started_at,
+                                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                                        connection_phase: Some("response_body".into()),
+                                        reused_socket: None,
+                                        upstream_response_received: true,
+                                        upstream_status: Some(status),
+                                        last_upstream_event: None,
+                                        last_upstream_event_age_ms: None,
+                                        retry_reason: Some(retry_plan.reason.clone()),
+                                        retry_delay_ms: Some(retry_plan.delay_ms as i64),
+                                        stop_reason: None,
+                                        error_code: Some("upstream_idle_timeout".into()),
+                                    },
+                                );
+                                if let Some(rl) = &retry_plan.rate_limit_kind {
+                                    final_rate_limit_kind = Some(rl.clone());
+                                }
+                                let wait = wait_before_retry(
+                                    &mut job,
+                                    &retry_plan,
+                                    total_retries,
+                                    wants_sse,
+                                    heartbeat_ms,
+                                    &mut next_heartbeat_at,
+                                    protocol,
+                                    &effective_path,
+                                    &mut heartbeat_opened,
+                                    &mut sse_tx,
+                                )
+                                .await;
+                                if matches!(wait, WaitOutcome::Cancelled) {
+                                    if sse_tx.is_some() {
+                                        final_status = Some(StatusCode::OK.as_u16());
+                                    }
+                                    final_error_code = Some("client_disconnected".into());
+                                    final_response_status = Some("cancelled".into());
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                let FailMeta {
+                    stop_reason,
+                    rate_limit_kind: rl_kind,
+                    error_code: custom_err_code,
+                    error_type: custom_err_type,
+                } = fail_meta.unwrap_or_else(|| FailMeta {
                     stop_reason: Some("upstream_idle_timeout".into()),
+                    rate_limit_kind: None,
                     error_code: Some("upstream_idle_timeout".into()),
+                    error_type: Some("timeout".into()),
                 });
-                final_error_code = Some("upstream_idle_timeout".into());
-                final_error_type = Some("timeout".into());
+                let eff_code = custom_err_code
+                    .clone()
+                    .unwrap_or_else(|| "upstream_idle_timeout".into());
+                push_attempt_log(
+                    &mut attempts_log,
+                    AttemptLogRow {
+                        id: None,
+                        request_id: job.request_id.clone(),
+                        attempt,
+                        started_at: attempt_started_at,
+                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                        connection_phase: Some("response_body".into()),
+                        reused_socket: None,
+                        upstream_response_received: true,
+                        upstream_status: Some(status),
+                        last_upstream_event: None,
+                        last_upstream_event_age_ms: None,
+                        retry_reason: None,
+                        retry_delay_ms: None,
+                        stop_reason: stop_reason.or_else(|| Some("upstream_idle_timeout".into())),
+                        error_code: Some(eff_code.clone()),
+                    },
+                );
+                final_rate_limit_kind = rl_kind.or(final_rate_limit_kind);
+                final_error_code = Some(eff_code.clone());
+                final_error_type = custom_err_type.or(Some("timeout".into()));
                 final_response_status = Some("timeout".into());
                 if let Some(tx) = &sse_tx {
                     final_status = Some(StatusCode::OK.as_u16());
                     let frame = terminal_sse_error_frame(
                         protocol,
                         &effective_path,
-                        "upstream_idle_timeout",
+                        &eff_code,
                         "Upstream timed out while streaming response body",
                     );
-                    let _ = tx.send(Ok(frame)).await;
+                    let _ = send_sse_chunk(tx, frame, &job.cancel).await;
                 } else {
                     final_status = Some(StatusCode::GATEWAY_TIMEOUT.as_u16());
                     pending_response = Some(json_error_response(
                         StatusCode::GATEWAY_TIMEOUT,
-                        "upstream_idle_timeout",
+                        &eff_code,
                         "Upstream timed out while streaming response body",
                     ));
                 }
                 break;
             }
             BodyReadOutcome::IoError(err) => {
-                attempts_log.push(AttemptLogRow {
-                    id: None,
-                    request_id: job.request_id.clone(),
-                    attempt,
-                    started_at: attempt_started_at,
-                    duration_ms: elapsed_ms(attempt_instant) as i64,
-                    connection_phase: Some("response_body".into()),
-                    reused_socket: None,
-                    upstream_response_received: true,
-                    upstream_status: Some(status),
-                    last_upstream_event: None,
-                    last_upstream_event_age_ms: None,
-                    retry_reason: None,
-                    retry_delay_ms: None,
+                let mut fail_meta: Option<FailMeta> = None;
+                if job.retry_allowed && !output_committed {
+                    let ctx = make_hook_ctx(
+                        &job,
+                        protocol,
+                        &effective_path,
+                        &effective_query,
+                        attempt,
+                        &bucket_retries,
+                        total_retries,
+                    );
+                    let failure = AttemptFailureInput {
+                        stage: "response_body".into(),
+                        status: Some(status),
+                        headers: resp_headers_map.clone(),
+                        body_text: Some(err.to_string()),
+                        sse_event: None,
+                        connect_error_code: Some("upstream_read_error".into()),
+                        is_pre_connect: false,
+                        consecutive_connect_retries,
+                        output_committed,
+                        has_response_output: output_committed,
+                    };
+                    let decision = job.state.dispatcher.classify_attempt(&ctx, &failure).await;
+                    record_plugin_executions(
+                        &job.request_id,
+                        decision.executions,
+                        &mut plugin_exec_rows,
+                    );
+                    match decision.value {
+                        AttemptDecision::Fail {
+                            stop_reason,
+                            rate_limit_kind,
+                            error_code,
+                            error_type,
+                        } => {
+                            fail_meta = Some(FailMeta {
+                                stop_reason,
+                                rate_limit_kind,
+                                error_code,
+                                error_type,
+                            });
+                        }
+                        other => {
+                            if let Some(retry_plan) = try_consume_retry_budget(
+                                other,
+                                &mut bucket_retries,
+                                &mut total_retries,
+                                &mut heartbeat_ms,
+                                &mut idle_timeout_ms,
+                                &mut next_heartbeat_at,
+                            ) {
+                                push_attempt_log(
+                                    &mut attempts_log,
+                                    AttemptLogRow {
+                                        id: None,
+                                        request_id: job.request_id.clone(),
+                                        attempt,
+                                        started_at: attempt_started_at,
+                                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                                        connection_phase: Some("response_body".into()),
+                                        reused_socket: None,
+                                        upstream_response_received: true,
+                                        upstream_status: Some(status),
+                                        last_upstream_event: None,
+                                        last_upstream_event_age_ms: None,
+                                        retry_reason: Some(retry_plan.reason.clone()),
+                                        retry_delay_ms: Some(retry_plan.delay_ms as i64),
+                                        stop_reason: None,
+                                        error_code: Some("upstream_read_error".into()),
+                                    },
+                                );
+                                if let Some(rl) = &retry_plan.rate_limit_kind {
+                                    final_rate_limit_kind = Some(rl.clone());
+                                }
+                                let wait = wait_before_retry(
+                                    &mut job,
+                                    &retry_plan,
+                                    total_retries,
+                                    wants_sse,
+                                    heartbeat_ms,
+                                    &mut next_heartbeat_at,
+                                    protocol,
+                                    &effective_path,
+                                    &mut heartbeat_opened,
+                                    &mut sse_tx,
+                                )
+                                .await;
+                                if matches!(wait, WaitOutcome::Cancelled) {
+                                    if sse_tx.is_some() {
+                                        final_status = Some(StatusCode::OK.as_u16());
+                                    }
+                                    final_error_code = Some("client_disconnected".into());
+                                    final_response_status = Some("cancelled".into());
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                let FailMeta {
+                    stop_reason,
+                    rate_limit_kind: rl_kind,
+                    error_code: custom_err_code,
+                    error_type: custom_err_type,
+                } = fail_meta.unwrap_or_else(|| FailMeta {
                     stop_reason: Some("upstream_read_error".into()),
+                    rate_limit_kind: None,
                     error_code: Some("upstream_read_error".into()),
+                    error_type: Some("io_error".into()),
                 });
+                let eff_code = custom_err_code
+                    .clone()
+                    .unwrap_or_else(|| "upstream_read_error".into());
+                push_attempt_log(
+                    &mut attempts_log,
+                    AttemptLogRow {
+                        id: None,
+                        request_id: job.request_id.clone(),
+                        attempt,
+                        started_at: attempt_started_at,
+                        duration_ms: elapsed_ms(attempt_instant) as i64,
+                        connection_phase: Some("response_body".into()),
+                        reused_socket: None,
+                        upstream_response_received: true,
+                        upstream_status: Some(status),
+                        last_upstream_event: None,
+                        last_upstream_event_age_ms: None,
+                        retry_reason: None,
+                        retry_delay_ms: None,
+                        stop_reason: stop_reason.or_else(|| Some("upstream_read_error".into())),
+                        error_code: Some(eff_code.clone()),
+                    },
+                );
                 let msg = format!("Failed reading upstream response body: {err}");
-                final_error_code = Some("upstream_read_error".into());
+                final_rate_limit_kind = rl_kind.or(final_rate_limit_kind);
+                final_error_code = Some(eff_code.clone());
+                final_error_type = custom_err_type.or(Some("io_error".into()));
                 final_response_status = Some("error".into());
                 if let Some(tx) = &sse_tx {
                     final_status = Some(StatusCode::OK.as_u16());
                     let frame = terminal_sse_error_frame(
                         protocol,
                         &effective_path,
-                        "upstream_read_error",
+                        &eff_code,
                         &msg,
                     );
-                    let _ = tx.send(Ok(frame)).await;
+                    let _ = send_sse_chunk(tx, frame, &job.cancel).await;
                 } else {
                     final_status = Some(StatusCode::BAD_GATEWAY.as_u16());
                     pending_response = Some(json_error_response(
                         StatusCode::BAD_GATEWAY,
-                        "upstream_read_error",
+                        &eff_code,
                         &msg,
                     ));
                 }
@@ -1563,24 +2099,28 @@ async fn run_proxy_job(mut job: ProxyJob) {
                         &mut total_retries,
                         &mut heartbeat_ms,
                         &mut idle_timeout_ms,
+                        &mut next_heartbeat_at,
                     ) {
-                        attempts_log.push(AttemptLogRow {
-                            id: None,
-                            request_id: job.request_id.clone(),
-                            attempt,
-                            started_at: attempt_started_at,
-                            duration_ms: elapsed_ms(attempt_instant) as i64,
-                            connection_phase: Some("response_body".into()),
-                            reused_socket: None,
-                            upstream_response_received: true,
-                            upstream_status: Some(status),
-                            last_upstream_event: None,
-                            last_upstream_event_age_ms: None,
-                            retry_reason: Some(retry_plan.reason.clone()),
-                            retry_delay_ms: Some(retry_plan.delay_ms as i64),
-                            stop_reason: None,
-                            error_code: Some(format!("http_{status}")),
-                        });
+                        push_attempt_log(
+                            &mut attempts_log,
+                            AttemptLogRow {
+                                id: None,
+                                request_id: job.request_id.clone(),
+                                attempt,
+                                started_at: attempt_started_at,
+                                duration_ms: elapsed_ms(attempt_instant) as i64,
+                                connection_phase: Some("response_body".into()),
+                                reused_socket: None,
+                                upstream_response_received: true,
+                                upstream_status: Some(status),
+                                last_upstream_event: None,
+                                last_upstream_event_age_ms: None,
+                                retry_reason: Some(retry_plan.reason.clone()),
+                                retry_delay_ms: Some(retry_plan.delay_ms as i64),
+                                stop_reason: None,
+                                error_code: Some(format!("http_{status}")),
+                            },
+                        );
                         if let Some(rl) = &retry_plan.rate_limit_kind {
                             final_rate_limit_kind = Some(rl.clone());
                         }
@@ -1590,6 +2130,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
                             total_retries,
                             wants_sse,
                             heartbeat_ms,
+                            &mut next_heartbeat_at,
                             protocol,
                             &effective_path,
                             &mut heartbeat_opened,
@@ -1597,6 +2138,9 @@ async fn run_proxy_job(mut job: ProxyJob) {
                         )
                         .await;
                         if matches!(wait, WaitOutcome::Cancelled) {
+                            if sse_tx.is_some() {
+                                final_status = Some(StatusCode::OK.as_u16());
+                            }
                             final_error_code = Some("client_disconnected".into());
                             final_response_status = Some("cancelled".into());
                             break;
@@ -1630,34 +2174,31 @@ async fn run_proxy_job(mut job: ProxyJob) {
             .await;
         record_plugin_executions(&job.request_id, body_res.executions, &mut plugin_exec_rows);
 
-        let final_body = match body_res.value {
-            ResponseBodyAction::Pass => body_bytes,
-            ResponseBodyAction::Replace(replaced) => replaced,
-        };
+        push_attempt_log(
+            &mut attempts_log,
+            AttemptLogRow {
+                id: None,
+                request_id: job.request_id.clone(),
+                attempt,
+                started_at: attempt_started_at,
+                duration_ms: elapsed_ms(attempt_instant) as i64,
+                connection_phase: Some("response_body".into()),
+                reused_socket: None,
+                upstream_response_received: true,
+                upstream_status: Some(status),
+                last_upstream_event: None,
+                last_upstream_event_age_ms: None,
+                retry_reason: None,
+                retry_delay_ms: None,
+                stop_reason: body_stop_reason,
+                error_code: (status >= 400).then(|| {
+                    final_error_code
+                        .clone()
+                        .unwrap_or_else(|| format!("http_{status}"))
+                }),
+            },
+        );
 
-        attempts_log.push(AttemptLogRow {
-            id: None,
-            request_id: job.request_id.clone(),
-            attempt,
-            started_at: attempt_started_at,
-            duration_ms: elapsed_ms(attempt_instant) as i64,
-            connection_phase: Some("response_body".into()),
-            reused_socket: None,
-            upstream_response_received: true,
-            upstream_status: Some(status),
-            last_upstream_event: None,
-            last_upstream_event_age_ms: None,
-            retry_reason: None,
-            retry_delay_ms: None,
-            stop_reason: body_stop_reason,
-            error_code: (status >= 400).then(|| {
-                final_error_code
-                    .clone()
-                    .unwrap_or_else(|| format!("http_{status}"))
-            }),
-        });
-
-        final_status = Some(status);
         final_response_status = Some(if status < 400 {
             "completed".into()
         } else {
@@ -1668,30 +2209,70 @@ async fn run_proxy_job(mut job: ProxyJob) {
         }
 
         if let Some(tx) = &sse_tx {
-            // Heartbeat SSE stream was already opened: wrap terminal non-SSE payload as SSE frame.
-            let frame = if status >= 400 {
-                let text = String::from_utf8_lossy(&final_body);
-                terminal_sse_error_frame(
-                    protocol,
-                    &effective_path,
-                    final_error_code.as_deref().unwrap_or("upstream_error"),
-                    text.trim(),
-                )
-            } else {
-                let text = String::from_utf8_lossy(&final_body);
-                SynthesizedSseEvent {
-                    event: None,
-                    data: text.into_owned(),
+            // Heartbeat SSE stream was already opened with HTTP 200:
+            // record final_status = 200 consistently while keeping upstream_status in AttemptLogRow.
+            final_status = Some(StatusCode::OK.as_u16());
+            match body_res.value {
+                ResponseBodyAction::SseEvents(events) => {
+                    for ev in events {
+                        let wire = ev.to_wire_bytes();
+                        if !wire.is_empty() && !send_sse_chunk(tx, wire, &job.cancel).await {
+                            break;
+                        }
+                    }
                 }
-                .to_wire_bytes()
-            };
-            let _ = tx.send(Ok(frame)).await;
+                ResponseBodyAction::Replace(replaced) => {
+                    if looks_like_sse_wire_frames(&replaced) {
+                        let wire = ensure_sse_wire_termination(replaced);
+                        let _ = send_sse_chunk(tx, wire, &job.cancel).await;
+                    } else {
+                        let frame = wrap_non_sse_body_for_open_sse(
+                            protocol,
+                            &effective_path,
+                            status,
+                            final_error_code.as_deref(),
+                            &replaced,
+                        );
+                        let _ = send_sse_chunk(tx, frame, &job.cancel).await;
+                    }
+                }
+                ResponseBodyAction::Pass => {
+                    let frame = wrap_non_sse_body_for_open_sse(
+                        protocol,
+                        &effective_path,
+                        status,
+                        final_error_code.as_deref(),
+                        &body_bytes,
+                    );
+                    let _ = send_sse_chunk(tx, frame, &job.cancel).await;
+                }
+            }
         } else {
-            pending_response = Some(build_buffered_response(
-                status,
-                &resp_headers_map,
-                final_body,
-            ));
+            final_status = Some(status);
+            match body_res.value {
+                ResponseBodyAction::Pass => {
+                    pending_response = Some(build_buffered_response(
+                        status,
+                        &cleaned_resp_headers,
+                        body_bytes,
+                    ));
+                }
+                ResponseBodyAction::Replace(replaced) => {
+                    pending_response = Some(build_buffered_response(
+                        status,
+                        &cleaned_resp_headers,
+                        replaced,
+                    ));
+                }
+                ResponseBodyAction::SseEvents(events) => {
+                    pending_response = Some(build_short_circuit_response(
+                        status,
+                        resp_headers_map,
+                        None,
+                        Some(events),
+                    ));
+                }
+            }
         }
 
         break;
@@ -1702,7 +2283,7 @@ async fn run_proxy_job(mut job: ProxyJob) {
         job.body_source = RequestBodySource::Buffered(b);
     }
 
-    // Finalize diagnostics and persist SQLite records BEFORE closing SSE / sending buffered response
+    // Finalize diagnostics and persist SQLite records BEFORE closing SSE / passthrough stream / sending buffered response
     // so callers observing response completion immediately see persisted traces.
     let meta = FinalizeMeta {
         status: final_status,
@@ -1725,8 +2306,9 @@ async fn run_proxy_job(mut job: ProxyJob) {
     )
     .await;
 
-    // Close SSE stream (if open) or deliver buffered HTTP response.
+    // Close open streams or deliver buffered HTTP response.
     drop(sse_tx);
+    drop(passthrough_tx);
     if let Some(resp) = pending_response
         && let Some(tx) = job.response_tx.take()
     {
@@ -1742,18 +2324,30 @@ enum SseAttemptOutcome {
     Finished {
         last_event: Option<String>,
         last_event_age_ms: Option<i64>,
+        response_status: Option<String>,
+        stop_reason: Option<String>,
+        rate_limit_kind: Option<String>,
         error_code: Option<String>,
         error_type: Option<String>,
     },
     RetryRequested {
         decision: AttemptDecision,
+        probe_frames: Vec<SseFrame>,
         last_event: Option<String>,
         last_event_age_ms: Option<i64>,
         error_code: Option<String>,
+        error_type: Option<String>,
     },
-    IdleTimeoutPreCommit {
+    PreCommitError {
+        status_code: StatusCode,
         last_event: Option<String>,
         last_event_age_ms: Option<i64>,
+        response_status: String,
+        stop_reason: Option<String>,
+        rate_limit_kind: Option<String>,
+        error_code: Option<String>,
+        error_type: Option<String>,
+        message: String,
     },
     Cancelled {
         last_event: Option<String>,
@@ -1766,6 +2360,7 @@ async fn handle_sse_attempt(
     job: &mut ProxyJob,
     decoded_stream: &mut BoxStream<'static, Result<Bytes, std::io::Error>>,
     status: u16,
+    cleaned_resp_headers: &HeaderMap,
     resp_headers: &HashMap<String, String>,
     protocol: Protocol,
     effective_path: &str,
@@ -1776,6 +2371,7 @@ async fn handle_sse_attempt(
     consecutive_connect_retries: u32,
     heartbeat_ms: u64,
     idle_timeout_ms: u64,
+    next_heartbeat_at: &mut Option<tokio::time::Instant>,
     output_committed: &mut bool,
     heartbeat_opened: &mut bool,
     sse_tx: &mut Option<mpsc::Sender<Result<Bytes, std::io::Error>>>,
@@ -1789,9 +2385,18 @@ async fn handle_sse_attempt(
     let mut last_progress_instant = Instant::now();
     let mut idle_deadline = (idle_timeout_ms > 0)
         .then(|| tokio::time::Instant::now() + Duration::from_millis(idle_timeout_ms));
-    let mut next_hb_deadline = (heartbeat_ms > 0)
-        .then(|| tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+    if heartbeat_ms > 0 {
+        if next_heartbeat_at.is_none() {
+            *next_heartbeat_at =
+                Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+        }
+    } else {
+        *next_heartbeat_at = None;
+    }
 
+    let mut stream_response_status: Option<String> = None;
+    let mut stream_stop_reason: Option<String> = None;
+    let mut stream_rate_limit_kind: Option<String> = None;
     let mut stream_error_code: Option<String> = None;
     let mut stream_error_type: Option<String> = None;
 
@@ -1803,7 +2408,7 @@ async fn handle_sse_attempt(
             }
         };
         let hb_fut = async {
-            match next_hb_deadline {
+            match *next_heartbeat_at {
                 Some(dl) => tokio::time::sleep_until(dl).await,
                 None => std::future::pending::<()>().await,
             }
@@ -1819,6 +2424,7 @@ async fn handle_sse_attempt(
             }
             _ = idle_fut => {
                 let age_ms = Some(elapsed_ms(last_progress_instant) as i64);
+                let mut fail_meta: Option<FailMeta> = None;
                 if !*output_committed && job.retry_allowed {
                     let ctx = make_hook_ctx(
                         job,
@@ -1843,54 +2449,102 @@ async fn handle_sse_attempt(
                     };
                     let decision = job.state.dispatcher.classify_attempt(&ctx, &failure).await;
                     record_plugin_executions(&job.request_id, decision.executions, plugin_exec_rows);
-                    if matches!(decision.value, AttemptDecision::Retry { .. }) {
-                        return SseAttemptOutcome::RetryRequested {
-                            decision: decision.value,
-                            last_event,
-                            last_event_age_ms: age_ms,
-                            error_code: Some("upstream_idle_timeout".into()),
-                        };
+                    match decision.value {
+                        AttemptDecision::Retry { .. } => {
+                            return SseAttemptOutcome::RetryRequested {
+                                decision: decision.value,
+                                probe_frames,
+                                last_event,
+                                last_event_age_ms: age_ms,
+                                error_code: Some("upstream_idle_timeout".into()),
+                                error_type: Some("timeout".into()),
+                            };
+                        }
+                        AttemptDecision::Fail {
+                            stop_reason,
+                            rate_limit_kind,
+                            error_code,
+                            error_type,
+                        } => {
+                            fail_meta = Some(FailMeta {
+                                stop_reason,
+                                rate_limit_kind,
+                                error_code,
+                                error_type,
+                            });
+                        }
+                        AttemptDecision::Pass => {}
                     }
                 }
+
+                let FailMeta {
+                    stop_reason,
+                    rate_limit_kind,
+                    error_code: custom_code,
+                    error_type: custom_type,
+                } = fail_meta.unwrap_or_else(|| FailMeta {
+                    stop_reason: Some("upstream_idle_timeout".into()),
+                    rate_limit_kind: None,
+                    error_code: Some("upstream_idle_timeout".into()),
+                    error_type: Some("timeout".into()),
+                });
+                let eff_code = custom_code.unwrap_or_else(|| "upstream_idle_timeout".into());
+                let eff_type = custom_type.or_else(|| Some("timeout".into()));
 
                 if *output_committed || *heartbeat_opened {
                     if let Some(tx) = sse_tx.as_ref() {
                         let frame = terminal_sse_error_frame(
                             protocol,
                             effective_path,
-                            "upstream_idle_timeout",
+                            &eff_code,
                             "Upstream SSE stream went idle without progress",
                         );
-                        let _ = tx.send(Ok(frame)).await;
+                        let _ = send_sse_chunk(tx, frame, &job.cancel).await;
                     }
                     return SseAttemptOutcome::Finished {
                         last_event,
                         last_event_age_ms: age_ms,
-                        error_code: Some("upstream_idle_timeout".into()),
-                        error_type: Some("timeout".into()),
+                        response_status: Some("timeout".into()),
+                        stop_reason: stop_reason.or_else(|| Some("upstream_idle_timeout".into())),
+                        rate_limit_kind,
+                        error_code: Some(eff_code),
+                        error_type: eff_type,
                     };
                 }
 
-                return SseAttemptOutcome::IdleTimeoutPreCommit {
+                return SseAttemptOutcome::PreCommitError {
+                    status_code: StatusCode::GATEWAY_TIMEOUT,
                     last_event,
                     last_event_age_ms: age_ms,
+                    response_status: "timeout".into(),
+                    stop_reason: stop_reason.or_else(|| Some("upstream_idle_timeout".into())),
+                    rate_limit_kind,
+                    error_code: Some(eff_code),
+                    error_type: eff_type,
+                    message: "Upstream stream went idle before producing output".into(),
                 };
             }
             _ = hb_fut => {
-                // Local heartbeat between SSE frames — MUST NOT reset `idle_deadline`.
+                // Local heartbeat between SSE frames — MUST NOT reset `idle_deadline`,
+                // but backpressure time spent writing to the client pauses `idle_deadline`.
                 if !*heartbeat_opened && !*output_committed {
                     ensure_sse_open(
                         &mut job.response_tx,
                         sse_tx,
                         status,
-                        resp_headers,
+                        cleaned_resp_headers,
                         &job.cancel,
                     );
                     *heartbeat_opened = true;
                 }
                 if let Some(tx) = sse_tx.as_ref() {
                     let hb = Bytes::from_static(heartbeat_frame(protocol, effective_path));
-                    if tx.send(Ok(hb)).await.is_err() {
+                    let send_started = Instant::now();
+                    let sent = send_sse_chunk(tx, hb, &job.cancel).await;
+                    if let Some(dl) = idle_deadline.as_mut() {
+                        *dl += send_started.elapsed();
+                    }
+                    if !sent {
                         return SseAttemptOutcome::Cancelled {
                             last_event,
                             last_event_age_ms: Some(elapsed_ms(last_progress_instant) as i64),
@@ -1898,7 +2552,7 @@ async fn handle_sse_attempt(
                     }
                 }
                 if heartbeat_ms > 0 {
-                    next_hb_deadline =
+                    *next_heartbeat_at =
                         Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
                 }
             }
@@ -1906,6 +2560,42 @@ async fn handle_sse_attempt(
                 match chunk_opt {
                     Some(Ok(chunk)) => {
                         let frames = parser.push(&chunk);
+                        if parser.buffered_len() > MAX_SSE_FRAME_BUFFER_BYTES {
+                            let age_ms = Some(elapsed_ms(last_progress_instant) as i64);
+                            let msg = "Upstream SSE frame exceeded 4 MiB buffer limit";
+                            if *output_committed || *heartbeat_opened {
+                                if let Some(tx) = sse_tx.as_ref() {
+                                    let frame = terminal_sse_error_frame(
+                                        protocol,
+                                        effective_path,
+                                        "upstream_protocol_error",
+                                        msg,
+                                    );
+                                    let _ = send_sse_chunk(tx, frame, &job.cancel).await;
+                                }
+                                return SseAttemptOutcome::Finished {
+                                    last_event,
+                                    last_event_age_ms: age_ms,
+                                    response_status: Some("error".into()),
+                                    stop_reason: Some("upstream_protocol_error".into()),
+                                    rate_limit_kind: None,
+                                    error_code: Some("upstream_protocol_error".into()),
+                                    error_type: Some("protocol_error".into()),
+                                };
+                            }
+                            return SseAttemptOutcome::PreCommitError {
+                                status_code: StatusCode::BAD_GATEWAY,
+                                last_event,
+                                last_event_age_ms: age_ms,
+                                response_status: "error".into(),
+                                stop_reason: Some("upstream_protocol_error".into()),
+                                rate_limit_kind: None,
+                                error_code: Some("upstream_protocol_error".into()),
+                                error_type: Some("protocol_error".into()),
+                                message: msg.into(),
+                            };
+                        }
+
                         for frame in frames {
                             if frame.is_progress_event() {
                                 last_progress_instant = Instant::now();
@@ -1921,6 +2611,7 @@ async fn handle_sse_attempt(
                             if !*output_committed {
                                 if frame.is_error_frame() && !frame.has_committed_output() {
                                     let age_ms = Some(elapsed_ms(last_progress_instant) as i64);
+                                    let mut fail_meta: Option<FailMeta> = None;
                                     if job.retry_allowed {
                                         let ctx = make_hook_ctx(
                                             job,
@@ -1953,16 +2644,37 @@ async fn handle_sse_attempt(
                                             decision.executions,
                                             plugin_exec_rows,
                                         );
-                                        if matches!(decision.value, AttemptDecision::Retry { .. }) {
-                                            // Discard buffered probe frames so failed attempt never leaks!
-                                            probe_frames.clear();
-                                            return SseAttemptOutcome::RetryRequested {
-                                                decision: decision.value,
-                                                last_event,
-                                                last_event_age_ms: age_ms,
-                                                error_code: extract_sse_error_code(&frame)
-                                                    .or_else(|| Some("sse_error".into())),
-                                            };
+                                        match decision.value {
+                                            AttemptDecision::Retry { .. } => {
+                                                // Keep probe frames (including this error frame) so
+                                                // `run_proxy_job` can flush them if retry budget is exhausted.
+                                                let err_code = extract_sse_error_code(&frame)
+                                                    .or_else(|| Some("sse_error".into()));
+                                                let err_type = extract_sse_error_type(&frame);
+                                                probe_frames.push(frame);
+                                                return SseAttemptOutcome::RetryRequested {
+                                                    decision: decision.value,
+                                                    probe_frames,
+                                                    last_event,
+                                                    last_event_age_ms: age_ms,
+                                                    error_code: err_code,
+                                                    error_type: err_type,
+                                                };
+                                            }
+                                            AttemptDecision::Fail {
+                                                stop_reason,
+                                                rate_limit_kind,
+                                                error_code,
+                                                error_type,
+                                            } => {
+                                                fail_meta = Some(FailMeta {
+                                                    stop_reason,
+                                                    rate_limit_kind,
+                                                    error_code,
+                                                    error_type,
+                                                });
+                                            }
+                                            AttemptDecision::Pass => {}
                                         }
                                     }
 
@@ -1972,11 +2684,12 @@ async fn handle_sse_attempt(
                                         &mut job.response_tx,
                                         sse_tx,
                                         status,
-                                        resp_headers,
+                                        cleaned_resp_headers,
                                         &job.cancel,
                                     );
                                     for buffered in probe_frames.drain(..) {
-                                        if !emit_sse_frame(
+                                        let emit_started = Instant::now();
+                                        let ok = emit_sse_frame(
                                             job,
                                             protocol,
                                             effective_path,
@@ -1989,18 +2702,32 @@ async fn handle_sse_attempt(
                                             sse_tx,
                                             plugin_exec_rows,
                                         )
-                                        .await
-                                        {
+                                        .await;
+                                        if let Some(dl) = idle_deadline.as_mut() {
+                                            *dl += emit_started.elapsed();
+                                        }
+                                        if !ok {
                                             return SseAttemptOutcome::Cancelled {
                                                 last_event,
                                                 last_event_age_ms: age_ms,
                                             };
                                         }
                                     }
-                                    stream_error_code = extract_sse_error_code(&frame)
+                                    let fm = fail_meta.unwrap_or_default();
+                                    stream_response_status = Some("failed".into());
+                                    stream_stop_reason = fm.stop_reason.or(stream_stop_reason);
+                                    stream_rate_limit_kind =
+                                        fm.rate_limit_kind.or(stream_rate_limit_kind);
+                                    stream_error_code = fm
+                                        .error_code
+                                        .or_else(|| extract_sse_error_code(&frame))
                                         .or_else(|| Some("sse_error".into()));
-                                    stream_error_type = extract_sse_error_type(&frame);
-                                    if !emit_sse_frame(
+                                    stream_error_type = fm
+                                        .error_type
+                                        .or_else(|| extract_sse_error_type(&frame));
+
+                                    let emit_started = Instant::now();
+                                    let ok = emit_sse_frame(
                                         job,
                                         protocol,
                                         effective_path,
@@ -2013,14 +2740,26 @@ async fn handle_sse_attempt(
                                         sse_tx,
                                         plugin_exec_rows,
                                     )
-                                    .await
-                                    {
+                                    .await;
+                                    if let Some(dl) = idle_deadline.as_mut() {
+                                        *dl += emit_started.elapsed();
+                                    }
+                                    if !ok {
                                         return SseAttemptOutcome::Cancelled {
                                             last_event,
                                             last_event_age_ms: age_ms,
                                         };
                                     }
                                     continue;
+                                }
+
+                                // If an error frame ALSO carries committed output (e.g. response.failed with output),
+                                // record failed status and error metadata before committing and streaming it.
+                                if frame.is_error_frame() {
+                                    stream_response_status = Some("failed".into());
+                                    stream_error_code = extract_sse_error_code(&frame)
+                                        .or_else(|| Some("sse_error".into()));
+                                    stream_error_type = extract_sse_error_type(&frame);
                                 }
 
                                 let frame_size = frame.raw.len().max(frame.data.len());
@@ -2034,17 +2773,18 @@ async fn handle_sse_attempt(
                                         &mut job.response_tx,
                                         sse_tx,
                                         status,
-                                        resp_headers,
+                                        cleaned_resp_headers,
                                         &job.cancel,
                                     );
                                     if heartbeat_ms > 0 {
-                                        next_hb_deadline = Some(
+                                        *next_heartbeat_at = Some(
                                             tokio::time::Instant::now()
                                                 + Duration::from_millis(heartbeat_ms),
                                         );
                                     }
                                     for buffered in probe_frames.drain(..) {
-                                        if !emit_sse_frame(
+                                        let emit_started = Instant::now();
+                                        let ok = emit_sse_frame(
                                             job,
                                             protocol,
                                             effective_path,
@@ -2057,8 +2797,11 @@ async fn handle_sse_attempt(
                                             sse_tx,
                                             plugin_exec_rows,
                                         )
-                                        .await
-                                        {
+                                        .await;
+                                        if let Some(dl) = idle_deadline.as_mut() {
+                                            *dl += emit_started.elapsed();
+                                        }
+                                        if !ok {
                                             return SseAttemptOutcome::Cancelled {
                                                 last_event,
                                                 last_event_age_ms: Some(
@@ -2071,11 +2814,13 @@ async fn handle_sse_attempt(
                             } else {
                                 // Already committed: never replay, stream directly through `on_sse_event`.
                                 if frame.is_error_frame() {
+                                    stream_response_status = Some("failed".into());
                                     stream_error_code = extract_sse_error_code(&frame)
                                         .or_else(|| Some("sse_error".into()));
                                     stream_error_type = extract_sse_error_type(&frame);
                                 }
-                                if !emit_sse_frame(
+                                let emit_started = Instant::now();
+                                let ok = emit_sse_frame(
                                     job,
                                     protocol,
                                     effective_path,
@@ -2088,8 +2833,11 @@ async fn handle_sse_attempt(
                                     sse_tx,
                                     plugin_exec_rows,
                                 )
-                                .await
-                                {
+                                .await;
+                                if let Some(dl) = idle_deadline.as_mut() {
+                                    *dl += emit_started.elapsed();
+                                }
+                                if !ok {
                                     return SseAttemptOutcome::Cancelled {
                                         last_event,
                                         last_event_age_ms: Some(
@@ -2098,7 +2846,7 @@ async fn handle_sse_attempt(
                                     };
                                 }
                                 if heartbeat_ms > 0 {
-                                    next_hb_deadline = Some(
+                                    *next_heartbeat_at = Some(
                                         tokio::time::Instant::now()
                                             + Duration::from_millis(heartbeat_ms),
                                     );
@@ -2108,6 +2856,7 @@ async fn handle_sse_attempt(
                     }
                     Some(Err(io_err)) => {
                         let age_ms = Some(elapsed_ms(last_progress_instant) as i64);
+                        let mut fail_meta: Option<FailMeta> = None;
                         if !*output_committed && job.retry_allowed {
                             let ctx = make_hook_ctx(
                                 job,
@@ -2136,57 +2885,74 @@ async fn handle_sse_attempt(
                                 decision.executions,
                                 plugin_exec_rows,
                             );
-                            if matches!(decision.value, AttemptDecision::Retry { .. }) {
-                                probe_frames.clear();
-                                return SseAttemptOutcome::RetryRequested {
-                                    decision: decision.value,
-                                    last_event,
-                                    last_event_age_ms: age_ms,
-                                    error_code: Some("upstream_stream_error".into()),
-                                };
+                            match decision.value {
+                                AttemptDecision::Retry { .. } => {
+                                    return SseAttemptOutcome::RetryRequested {
+                                        decision: decision.value,
+                                        probe_frames,
+                                        last_event,
+                                        last_event_age_ms: age_ms,
+                                        error_code: Some("upstream_stream_error".into()),
+                                        error_type: Some("stream_error".into()),
+                                    };
+                                }
+                                AttemptDecision::Fail {
+                                    stop_reason,
+                                    rate_limit_kind,
+                                    error_code,
+                                    error_type,
+                                } => {
+                                    fail_meta = Some(FailMeta {
+                                        stop_reason,
+                                        rate_limit_kind,
+                                        error_code,
+                                        error_type,
+                                    });
+                                }
+                                AttemptDecision::Pass => {}
                             }
                         }
 
-                        if *output_committed || *heartbeat_opened {
-                            if let Some(tx) = sse_tx.as_ref() {
-                                let frame = terminal_sse_error_frame(
-                                    protocol,
-                                    effective_path,
-                                    "upstream_stream_error",
-                                    &format!("Upstream SSE stream read error: {io_err}"),
-                                );
-                                let _ = tx.send(Ok(frame)).await;
-                            }
-                            return SseAttemptOutcome::Finished {
-                                last_event,
-                                last_event_age_ms: age_ms,
-                                error_code: Some("upstream_stream_error".into()),
-                                error_type: Some("stream_error".into()),
-                            };
-                        }
+                        let FailMeta {
+                            stop_reason,
+                            rate_limit_kind,
+                            error_code: custom_code,
+                            error_type: custom_type,
+                        } = fail_meta.unwrap_or_else(|| FailMeta {
+                            stop_reason: Some("upstream_stream_error".into()),
+                            rate_limit_kind: None,
+                            error_code: Some("upstream_stream_error".into()),
+                            error_type: Some("stream_error".into()),
+                        });
+                        let eff_code = custom_code.unwrap_or_else(|| "upstream_stream_error".into());
+                        let eff_type = custom_type.or_else(|| Some("stream_error".into()));
 
-                        // Pre-commit read error without retry -> open SSE and emit error frame.
-                        ensure_sse_open(
-                            &mut job.response_tx,
-                            sse_tx,
-                            status,
-                            resp_headers,
-                            &job.cancel,
-                        );
+                        if !(*output_committed || *heartbeat_opened) {
+                            ensure_sse_open(
+                                &mut job.response_tx,
+                                sse_tx,
+                                status,
+                                cleaned_resp_headers,
+                                &job.cancel,
+                            );
+                        }
                         if let Some(tx) = sse_tx.as_ref() {
                             let frame = terminal_sse_error_frame(
                                 protocol,
                                 effective_path,
-                                "upstream_stream_error",
+                                &eff_code,
                                 &format!("Upstream SSE stream read error: {io_err}"),
                             );
-                            let _ = tx.send(Ok(frame)).await;
+                            let _ = send_sse_chunk(tx, frame, &job.cancel).await;
                         }
                         return SseAttemptOutcome::Finished {
                             last_event,
                             last_event_age_ms: age_ms,
-                            error_code: Some("upstream_stream_error".into()),
-                            error_type: Some("stream_error".into()),
+                            response_status: Some("stream_error".into()),
+                            stop_reason: stop_reason.or_else(|| Some("upstream_stream_error".into())),
+                            rate_limit_kind,
+                            error_code: Some(eff_code),
+                            error_type: eff_type,
                         };
                     }
                     None => {
@@ -2228,15 +2994,34 @@ async fn handle_sse_attempt(
                                         decision.executions,
                                         plugin_exec_rows,
                                     );
-                                    if matches!(decision.value, AttemptDecision::Retry { .. }) {
-                                        probe_frames.clear();
-                                        return SseAttemptOutcome::RetryRequested {
-                                            decision: decision.value,
-                                            last_event,
-                                            last_event_age_ms: age_ms,
-                                            error_code: extract_sse_error_code(&frame)
-                                                .or_else(|| Some("sse_error".into())),
-                                        };
+                                    match decision.value {
+                                        AttemptDecision::Retry { .. } => {
+                                            let err_code = extract_sse_error_code(&frame)
+                                                .or_else(|| Some("sse_error".into()));
+                                            let err_type = extract_sse_error_type(&frame);
+                                            probe_frames.push(frame);
+                                            return SseAttemptOutcome::RetryRequested {
+                                                decision: decision.value,
+                                                probe_frames,
+                                                last_event,
+                                                last_event_age_ms: age_ms,
+                                                error_code: err_code,
+                                                error_type: err_type,
+                                            };
+                                        }
+                                        AttemptDecision::Fail {
+                                            stop_reason,
+                                            rate_limit_kind,
+                                            error_code,
+                                            error_type,
+                                        } => {
+                                            stream_stop_reason = stop_reason.or(stream_stop_reason);
+                                            stream_rate_limit_kind =
+                                                rate_limit_kind.or(stream_rate_limit_kind);
+                                            stream_error_code = error_code.or(stream_error_code);
+                                            stream_error_type = error_type.or(stream_error_type);
+                                        }
+                                        AttemptDecision::Pass => {}
                                     }
                                 }
                                 probe_frames.push(frame);
@@ -2246,14 +3031,19 @@ async fn handle_sse_attempt(
                                 &mut job.response_tx,
                                 sse_tx,
                                 status,
-                                resp_headers,
+                                cleaned_resp_headers,
                                 &job.cancel,
                             );
                             for buffered in probe_frames.drain(..) {
                                 if buffered.is_error_frame() {
-                                    stream_error_code = extract_sse_error_code(&buffered)
-                                        .or_else(|| Some("sse_error".into()));
-                                    stream_error_type = extract_sse_error_type(&buffered);
+                                    stream_response_status = Some("failed".into());
+                                    if stream_error_code.is_none() {
+                                        stream_error_code = extract_sse_error_code(&buffered)
+                                            .or_else(|| Some("sse_error".into()));
+                                    }
+                                    if stream_error_type.is_none() {
+                                        stream_error_type = extract_sse_error_type(&buffered);
+                                    }
                                 }
                                 let _ = emit_sse_frame(
                                     job,
@@ -2273,6 +3063,7 @@ async fn handle_sse_attempt(
                         } else {
                             for frame in trailing {
                                 if frame.is_error_frame() {
+                                    stream_response_status = Some("failed".into());
                                     stream_error_code = extract_sse_error_code(&frame)
                                         .or_else(|| Some("sse_error".into()));
                                     stream_error_type = extract_sse_error_type(&frame);
@@ -2297,6 +3088,9 @@ async fn handle_sse_attempt(
                         return SseAttemptOutcome::Finished {
                             last_event,
                             last_event_age_ms: age_ms,
+                            response_status: stream_response_status,
+                            stop_reason: stream_stop_reason,
+                            rate_limit_kind: stream_rate_limit_kind,
                             error_code: stream_error_code,
                             error_type: stream_error_type,
                         };
@@ -2304,6 +3098,18 @@ async fn handle_sse_attempt(
                 }
             }
         }
+    }
+}
+
+async fn send_sse_chunk(
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    bytes: Bytes,
+    cancel: &CancellationToken,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        res = tx.send(Ok(bytes)) => res.is_ok(),
     }
 }
 
@@ -2339,7 +3145,7 @@ async fn emit_sse_frame(
         .dispatcher
         .on_sse_event(&ctx, frame, heartbeat_opened)
         .await;
-    record_plugin_executions(&job.request_id, hook_res.executions, plugin_exec_rows);
+    record_sse_event_plugin_executions(&job.request_id, hook_res.executions, plugin_exec_rows);
 
     match hook_res.value {
         SseEventAction::Pass => {
@@ -2347,11 +3153,11 @@ async fn emit_sse_frame(
             if wire.is_empty() {
                 return true;
             }
-            tx.send(Ok(wire)).await.is_ok()
+            send_sse_chunk(tx, wire, &job.cancel).await
         }
         SseEventAction::Replace(chunks) => {
             for chunk in chunks {
-                if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                if !chunk.is_empty() && !send_sse_chunk(tx, chunk, &job.cancel).await {
                     return false;
                 }
             }
@@ -2378,6 +3184,7 @@ fn try_consume_retry_budget(
     total_retries: &mut u32,
     heartbeat_ms: &mut u64,
     idle_timeout_ms: &mut u64,
+    next_heartbeat_at: &mut Option<tokio::time::Instant>,
 ) -> Option<RetryPlan> {
     let AttemptDecision::Retry {
         bucket,
@@ -2410,6 +3217,14 @@ fn try_consume_retry_budget(
     *total_retries += 1;
     if let Some(hb) = heartbeat_interval_ms {
         *heartbeat_ms = hb;
+        if hb == 0 {
+            *next_heartbeat_at = None;
+        } else if let Some(dl) = next_heartbeat_at.as_mut() {
+            let max_dl = tokio::time::Instant::now() + Duration::from_millis(hb);
+            if *dl > max_dl {
+                *dl = max_dl;
+            }
+        }
     }
     if let Some(idle) = upstream_idle_timeout_ms {
         *idle_timeout_ms = idle;
@@ -2435,11 +3250,25 @@ async fn wait_before_retry(
     total_retries: u32,
     wants_sse: bool,
     heartbeat_ms: u64,
+    next_heartbeat_at: &mut Option<tokio::time::Instant>,
     protocol: Protocol,
     effective_path: &str,
     heartbeat_opened: &mut bool,
     sse_tx: &mut Option<mpsc::Sender<Result<Bytes, std::io::Error>>>,
 ) -> WaitOutcome {
+    // Drain any stale `retry_now` permit that arrived before this retry wait started.
+    tokio::select! {
+        biased;
+        _ = job.retry_notify.notified() => {}
+        _ = std::future::ready(()) => {}
+    }
+
+    // Register fresh waiter BEFORE publishing `"retrying"` phase so immediate Control API
+    // `retry_now` triggers are never missed.
+    let retry_notified = job.retry_notify.notified();
+    tokio::pin!(retry_notified);
+    retry_notified.as_mut().enable();
+
     job.state.live.update(
         &job.request_id,
         LivePatch {
@@ -2453,21 +3282,48 @@ async fn wait_before_retry(
         },
     );
 
+    if wants_sse && heartbeat_ms > 0 && next_heartbeat_at.is_none() {
+        *next_heartbeat_at =
+            Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+    } else if !wants_sse || heartbeat_ms == 0 {
+        *next_heartbeat_at = None;
+    }
+
     if plan.delay_ms == 0 {
-        return if job.cancel.is_cancelled() {
-            WaitOutcome::Cancelled
-        } else {
-            WaitOutcome::Ready
-        };
+        if job.cancel.is_cancelled() {
+            return WaitOutcome::Cancelled;
+        }
+        if wants_sse
+            && heartbeat_ms > 0
+            && next_heartbeat_at.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+        {
+            if !*heartbeat_opened {
+                ensure_sse_open(
+                    &mut job.response_tx,
+                    sse_tx,
+                    StatusCode::OK.as_u16(),
+                    &HeaderMap::new(),
+                    &job.cancel,
+                );
+                *heartbeat_opened = true;
+            }
+            if let Some(tx) = sse_tx.as_ref() {
+                let hb = Bytes::from_static(heartbeat_frame(protocol, effective_path));
+                if !send_sse_chunk(tx, hb, &job.cancel).await {
+                    return WaitOutcome::Cancelled;
+                }
+            }
+            *next_heartbeat_at =
+                Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+        }
+        return WaitOutcome::Ready;
     }
 
     let sleep_deadline = tokio::time::Instant::now() + Duration::from_millis(plan.delay_ms);
-    let mut next_hb = (wants_sse && heartbeat_ms > 0)
-        .then(|| tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
 
     loop {
         let hb_fut = async {
-            match next_hb {
+            match *next_heartbeat_at {
                 Some(dl) => tokio::time::sleep_until(dl).await,
                 None => std::future::pending::<()>().await,
             }
@@ -2476,35 +3332,36 @@ async fn wait_before_retry(
         tokio::select! {
             biased;
             _ = job.cancel.cancelled() => return WaitOutcome::Cancelled,
-            _ = job.retry_notify.notified() => return WaitOutcome::Ready,
-            _ = tokio::time::sleep_until(sleep_deadline) => return WaitOutcome::Ready,
+            _ = &mut retry_notified => return WaitOutcome::Ready,
             _ = hb_fut => {
                 if !*heartbeat_opened {
                     ensure_sse_open(
                         &mut job.response_tx,
                         sse_tx,
                         StatusCode::OK.as_u16(),
-                        &HashMap::new(),
+                        &HeaderMap::new(),
                         &job.cancel,
                     );
                     *heartbeat_opened = true;
                 }
                 if let Some(tx) = sse_tx.as_ref() {
                     let hb = Bytes::from_static(heartbeat_frame(protocol, effective_path));
-                    if tx.send(Ok(hb)).await.is_err() {
+                    if !send_sse_chunk(tx, hb, &job.cancel).await {
                         return WaitOutcome::Cancelled;
                     }
                 }
                 if heartbeat_ms > 0 {
-                    next_hb = Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+                    *next_heartbeat_at =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
                 }
             }
+            _ = tokio::time::sleep_until(sleep_deadline) => return WaitOutcome::Ready,
         }
     }
 }
 
 // ============================================================================
-// Upstream Send & Buffered Body Read Helpers
+// Upstream Send, Buffered Body Read & Oversized Passthrough Helpers
 // ============================================================================
 
 enum SendOutcome {
@@ -2521,6 +3378,7 @@ async fn send_with_reliability<F>(
     idle_timeout_ms: u64,
     heartbeat_ms: u64,
     heartbeat_opened: bool,
+    next_heartbeat_at: &mut Option<tokio::time::Instant>,
     sse_tx: &Option<mpsc::Sender<Result<Bytes, std::io::Error>>>,
     protocol: Protocol,
     effective_path: &str,
@@ -2530,10 +3388,12 @@ where
 {
     tokio::pin!(fut);
 
-    let idle_deadline = (idle_timeout_ms > 0)
+    let mut idle_deadline = (idle_timeout_ms > 0)
         .then(|| tokio::time::Instant::now() + Duration::from_millis(idle_timeout_ms));
-    let mut next_hb = (heartbeat_opened && heartbeat_ms > 0)
-        .then(|| tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+    if heartbeat_opened && heartbeat_ms > 0 && next_heartbeat_at.is_none() {
+        *next_heartbeat_at =
+            Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+    }
 
     loop {
         let idle_fut = async {
@@ -2542,8 +3402,13 @@ where
                 None => std::future::pending::<()>().await,
             }
         };
+        let hb_deadline = if heartbeat_opened && heartbeat_ms > 0 {
+            *next_heartbeat_at
+        } else {
+            None
+        };
         let hb_fut = async {
-            match next_hb {
+            match hb_deadline {
                 Some(dl) => tokio::time::sleep_until(dl).await,
                 None => std::future::pending::<()>().await,
             }
@@ -2556,12 +3421,18 @@ where
             _ = hb_fut => {
                 if let Some(tx) = sse_tx.as_ref() {
                     let hb = Bytes::from_static(heartbeat_frame(protocol, effective_path));
-                    if tx.send(Ok(hb)).await.is_err() {
+                    let send_started = Instant::now();
+                    let sent = send_sse_chunk(tx, hb, cancel).await;
+                    if let Some(dl) = idle_deadline.as_mut() {
+                        *dl += send_started.elapsed();
+                    }
+                    if !sent {
                         return SendOutcome::Cancelled;
                     }
                 }
                 if heartbeat_ms > 0 {
-                    next_hb = Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+                    *next_heartbeat_at =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
                 }
             }
             res = &mut fut => {
@@ -2576,6 +3447,11 @@ where
 
 enum BodyReadOutcome {
     Ok(Bytes),
+    TruncatedError(Bytes),
+    ExceededLimit {
+        prefix: Bytes,
+        overflow_chunk: Bytes,
+    },
     IdleTimeout,
     Cancelled,
     IoError(std::io::Error),
@@ -2588,16 +3464,20 @@ async fn read_buffered_response_body(
     idle_timeout_ms: u64,
     heartbeat_ms: u64,
     heartbeat_opened: bool,
+    next_heartbeat_at: &mut Option<tokio::time::Instant>,
     sse_tx: &Option<mpsc::Sender<Result<Bytes, std::io::Error>>>,
     protocol: Protocol,
     effective_path: &str,
     max_bytes: usize,
+    allow_overflow_passthrough: bool,
 ) -> BodyReadOutcome {
     let mut buf = BytesMut::new();
     let mut idle_deadline = (idle_timeout_ms > 0)
         .then(|| tokio::time::Instant::now() + Duration::from_millis(idle_timeout_ms));
-    let mut next_hb = (heartbeat_opened && heartbeat_ms > 0)
-        .then(|| tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+    if heartbeat_opened && heartbeat_ms > 0 && next_heartbeat_at.is_none() {
+        *next_heartbeat_at =
+            Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+    }
 
     loop {
         let idle_fut = async {
@@ -2606,8 +3486,13 @@ async fn read_buffered_response_body(
                 None => std::future::pending::<()>().await,
             }
         };
+        let hb_deadline = if heartbeat_opened && heartbeat_ms > 0 {
+            *next_heartbeat_at
+        } else {
+            None
+        };
         let hb_fut = async {
-            match next_hb {
+            match hb_deadline {
                 Some(dl) => tokio::time::sleep_until(dl).await,
                 None => std::future::pending::<()>().await,
             }
@@ -2620,12 +3505,18 @@ async fn read_buffered_response_body(
             _ = hb_fut => {
                 if let Some(tx) = sse_tx.as_ref() {
                     let hb = Bytes::from_static(heartbeat_frame(protocol, effective_path));
-                    if tx.send(Ok(hb)).await.is_err() {
+                    let send_started = Instant::now();
+                    let sent = send_sse_chunk(tx, hb, cancel).await;
+                    if let Some(dl) = idle_deadline.as_mut() {
+                        *dl += send_started.elapsed();
+                    }
+                    if !sent {
                         return BodyReadOutcome::Cancelled;
                     }
                 }
                 if heartbeat_ms > 0 {
-                    next_hb = Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
+                    *next_heartbeat_at =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(heartbeat_ms));
                 }
             }
             next = stream.next() => {
@@ -2636,17 +3527,273 @@ async fn read_buffered_response_body(
                                 tokio::time::Instant::now() + Duration::from_millis(idle_timeout_ms),
                             );
                         }
-                        let remaining = max_bytes.saturating_sub(buf.len());
-                        if remaining > 0 {
-                            let take = remaining.min(chunk.len());
-                            buf.extend_from_slice(&chunk[..take]);
+                        if buf.len().saturating_add(chunk.len()) > max_bytes {
+                            if allow_overflow_passthrough {
+                                return BodyReadOutcome::ExceededLimit {
+                                    prefix: buf.freeze(),
+                                    overflow_chunk: chunk,
+                                };
+                            }
+                            let remaining = max_bytes.saturating_sub(buf.len());
+                            if remaining > 0 {
+                                buf.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+                            }
+                            let marker = format!(
+                                "\n[firefly: error response body truncated after {max_bytes} bytes]"
+                            );
+                            buf.extend_from_slice(marker.as_bytes());
+                            return BodyReadOutcome::TruncatedError(buf.freeze());
                         }
+                        buf.extend_from_slice(&chunk);
                     }
                     Some(Err(err)) => return BodyReadOutcome::IoError(err),
                     None => return BodyReadOutcome::Ok(buf.freeze()),
                 }
             }
         }
+    }
+}
+
+enum PassthroughStreamOutcome {
+    Completed,
+    Cancelled,
+    IdleTimeout,
+    IoError(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_non_sse_passthrough(
+    job: &mut ProxyJob,
+    decoded_stream: &mut BoxStream<'static, Result<Bytes, std::io::Error>>,
+    status: u16,
+    cleaned_resp_headers: &HeaderMap,
+    strip_content_length: bool,
+    idle_timeout_ms: u64,
+    prefix: Bytes,
+    overflow_chunk: Bytes,
+    passthrough_tx: &mut Option<mpsc::Sender<Result<Bytes, std::io::Error>>>,
+) -> PassthroughStreamOutcome {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(SSE_CHANNEL_CAPACITY);
+    let stream = CancelOnDropStream::new(rx, job.cancel.clone());
+    let st = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    let mut builder = Response::builder().status(st);
+
+    for (k, v) in cleaned_resp_headers {
+        let lower = k.as_str().to_ascii_lowercase();
+        if HOP_BY_HOP_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        if strip_content_length && (lower == "content-encoding" || lower == "content-length") {
+            continue;
+        }
+        builder = builder.header(k.clone(), v.clone());
+    }
+
+    let resp = builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+
+    if let Some(rtx) = job.response_tx.take() {
+        let _ = rtx.send(resp);
+    }
+    *passthrough_tx = Some(tx);
+
+    let Some(tx) = passthrough_tx.as_ref() else {
+        return PassthroughStreamOutcome::Cancelled;
+    };
+
+    if !prefix.is_empty() && !send_sse_chunk(tx, prefix, &job.cancel).await {
+        return PassthroughStreamOutcome::Cancelled;
+    }
+    if !overflow_chunk.is_empty() && !send_sse_chunk(tx, overflow_chunk, &job.cancel).await {
+        return PassthroughStreamOutcome::Cancelled;
+    }
+
+    let mut idle_deadline = (idle_timeout_ms > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_millis(idle_timeout_ms));
+
+    loop {
+        let idle_fut = async {
+            match idle_deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = job.cancel.cancelled() => return PassthroughStreamOutcome::Cancelled,
+            _ = idle_fut => return PassthroughStreamOutcome::IdleTimeout,
+            next = decoded_stream.next() => {
+                match next {
+                    Some(Ok(chunk)) => {
+                        if idle_timeout_ms > 0 {
+                            idle_deadline = Some(
+                                tokio::time::Instant::now() + Duration::from_millis(idle_timeout_ms),
+                            );
+                        }
+                        if !chunk.is_empty() {
+                            let send_started = Instant::now();
+                            let sent = send_sse_chunk(tx, chunk, &job.cancel).await;
+                            if let Some(dl) = idle_deadline.as_mut() {
+                                *dl += send_started.elapsed();
+                            }
+                            if !sent {
+                                return PassthroughStreamOutcome::Cancelled;
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        let msg = err.to_string();
+                        tokio::select! {
+                            biased;
+                            _ = job.cancel.cancelled() => return PassthroughStreamOutcome::Cancelled,
+                            _ = tx.send(Err(err)) => {}
+                        }
+                        return PassthroughStreamOutcome::IoError(msg);
+                    }
+                    None => return PassthroughStreamOutcome::Completed,
+                }
+            }
+        }
+    }
+}
+
+async fn stream_oversized_body_over_open_sse(
+    decoded_stream: &mut BoxStream<'static, Result<Bytes, std::io::Error>>,
+    cancel: &CancellationToken,
+    idle_timeout_ms: u64,
+    prefix: Bytes,
+    overflow_chunk: Bytes,
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+) -> PassthroughStreamOutcome {
+    for initial in [prefix, overflow_chunk] {
+        if !initial.is_empty() {
+            let wire = SynthesizedSseEvent {
+                event: None,
+                data: String::from_utf8_lossy(&initial).into_owned(),
+            }
+            .to_wire_bytes();
+            if !wire.is_empty() && !send_sse_chunk(tx, wire, cancel).await {
+                return PassthroughStreamOutcome::Cancelled;
+            }
+        }
+    }
+
+    let mut idle_deadline = (idle_timeout_ms > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_millis(idle_timeout_ms));
+
+    loop {
+        let idle_fut = async {
+            match idle_deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return PassthroughStreamOutcome::Cancelled,
+            _ = idle_fut => return PassthroughStreamOutcome::IdleTimeout,
+            next = decoded_stream.next() => {
+                match next {
+                    Some(Ok(chunk)) => {
+                        if idle_timeout_ms > 0 {
+                            idle_deadline = Some(
+                                tokio::time::Instant::now() + Duration::from_millis(idle_timeout_ms),
+                            );
+                        }
+                        if !chunk.is_empty() {
+                            let wire = SynthesizedSseEvent {
+                                event: None,
+                                data: String::from_utf8_lossy(&chunk).into_owned(),
+                            }
+                            .to_wire_bytes();
+                            let send_started = Instant::now();
+                            let sent = wire.is_empty() || send_sse_chunk(tx, wire, cancel).await;
+                            if let Some(dl) = idle_deadline.as_mut() {
+                                *dl += send_started.elapsed();
+                            }
+                            if !sent {
+                                return PassthroughStreamOutcome::Cancelled;
+                            }
+                        }
+                    }
+                    Some(Err(err)) => return PassthroughStreamOutcome::IoError(err.to_string()),
+                    None => return PassthroughStreamOutcome::Completed,
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_passthrough_outcome(
+    request_id: &str,
+    attempt: u32,
+    attempt_started_at: String,
+    attempt_instant: Instant,
+    status: u16,
+    outcome: PassthroughStreamOutcome,
+    attempts_log: &mut Vec<AttemptLogRow>,
+    final_status: &mut Option<u16>,
+    final_response_status: &mut Option<String>,
+    final_error_code: &mut Option<String>,
+    final_error_type: &mut Option<String>,
+) {
+    let (resp_status, stop_reason, err_code, err_type) = match outcome {
+        PassthroughStreamOutcome::Completed => ("completed", None, None, None),
+        PassthroughStreamOutcome::Cancelled => (
+            "cancelled",
+            Some("client_disconnected".to_string()),
+            Some("client_disconnected".to_string()),
+            None,
+        ),
+        PassthroughStreamOutcome::IdleTimeout => (
+            "timeout",
+            Some("upstream_idle_timeout".to_string()),
+            Some("upstream_idle_timeout".to_string()),
+            Some("timeout".to_string()),
+        ),
+        PassthroughStreamOutcome::IoError(err) => {
+            tracing::warn!(request_id = %request_id, error = %err, "upstream passthrough stream read error");
+            (
+                "stream_error",
+                Some("upstream_read_error".to_string()),
+                Some("upstream_read_error".to_string()),
+                Some("io_error".to_string()),
+            )
+        }
+    };
+
+    push_attempt_log(
+        attempts_log,
+        AttemptLogRow {
+            id: None,
+            request_id: request_id.to_string(),
+            attempt,
+            started_at: attempt_started_at,
+            duration_ms: elapsed_ms(attempt_instant) as i64,
+            connection_phase: Some("streaming_passthrough".into()),
+            reused_socket: None,
+            upstream_response_received: true,
+            upstream_status: Some(status),
+            last_upstream_event: None,
+            last_upstream_event_age_ms: None,
+            retry_reason: None,
+            retry_delay_ms: None,
+            stop_reason,
+            error_code: err_code.clone(),
+        },
+    );
+
+    *final_status = Some(status);
+    *final_response_status = Some(resp_status.to_string());
+    if err_code.is_some() {
+        *final_error_code = err_code;
+    }
+    if err_type.is_some() {
+        *final_error_type = err_type;
     }
 }
 
@@ -2668,8 +3815,9 @@ fn decompress_response_stream(
             (Box::pin(ReaderStream::new(decoder)), true)
         }
         Some("deflate") => {
+            // Standard HTTP RFC 9110 / RFC 1950 `Content-Encoding: deflate` is zlib-wrapped deflate.
             let reader = StreamReader::new(io_stream);
-            let decoder = DeflateDecoder::new(reader);
+            let decoder = ZlibDecoder::new(reader);
             (Box::pin(ReaderStream::new(decoder)), true)
         }
         Some("br") => {
@@ -2740,10 +3888,11 @@ async fn finalize_and_persist(
     };
 
     let sanitized_headers = sanitize_headers_for_log(effective_headers);
+    let sanitized_query = sanitize_query_for_log(effective_query.as_deref());
     let replay_payload = json!({
         "method": job.method.as_str(),
         "path": effective_path,
-        "query": effective_query,
+        "query": sanitized_query,
         "protocol": protocol.as_str(),
         "content_type": sanitized_headers.get("content-type"),
         "body_bytes": job.req_body_len,
@@ -2772,18 +3921,21 @@ async fn finalize_and_persist(
         replay_payload_json,
     };
 
-    if let Err(err) = job.state.db.insert_request_log(&req_row) {
-        tracing::warn!(request_id = %job.request_id, error = %err, "failed to insert request_log");
-    } else {
-        for attempt_row in attempts_log {
-            if let Err(err) = job.state.db.insert_attempt_log(attempt_row) {
-                tracing::warn!(request_id = %job.request_id, error = %err, "failed to insert attempt_log");
-            }
+    let db = job.state.db.clone();
+    let req_id_for_log = job.request_id.clone();
+    let attempts_owned = attempts_log.to_vec();
+    let execs_owned = plugin_exec_rows.clone();
+    match tokio::task::spawn_blocking(move || {
+        db.insert_request_trace_batch(&req_row, &attempts_owned, &execs_owned)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(request_id = %req_id_for_log, error = %err, "failed to insert request trace batch");
         }
-        for exec_row in plugin_exec_rows.iter() {
-            if let Err(err) = job.state.db.insert_plugin_execution(exec_row) {
-                tracing::warn!(request_id = %job.request_id, error = %err, "failed to insert plugin_execution");
-            }
+        Err(join_err) => {
+            tracing::warn!(request_id = %req_id_for_log, error = %join_err, "request trace persistence task failed");
         }
     }
 
@@ -2822,6 +3974,19 @@ fn make_hook_ctx(
     }
 }
 
+fn push_attempt_log(attempts: &mut Vec<AttemptLogRow>, row: AttemptLogRow) {
+    if attempts.len() >= MAX_ATTEMPT_LOGS_PER_REQUEST {
+        // Keep index 0 (first attempt) and drop the oldest intermediate attempt to retain
+        // the most recent attempts within the per-request bound.
+        if attempts.len() > 1 {
+            attempts.remove(1);
+        } else {
+            attempts.clear();
+        }
+    }
+    attempts.push(row);
+}
+
 fn record_plugin_executions(
     request_id: &str,
     records: Vec<PluginExecutionRecord>,
@@ -2829,6 +3994,15 @@ fn record_plugin_executions(
 ) {
     let now = now_utc_timestamp();
     for rec in records {
+        if rec.hook == "on_sse_event"
+            && rec.action.eq_ignore_ascii_case("pass")
+            && rec.error.is_none()
+        {
+            continue;
+        }
+        if out.len() >= MAX_PLUGIN_EXEC_ROWS_PER_REQUEST {
+            break;
+        }
         out.push(PluginExecutionRow {
             id: None,
             request_id: request_id.to_string(),
@@ -2839,6 +4013,20 @@ fn record_plugin_executions(
             error: rec.error,
             created_at: now.clone(),
         });
+    }
+}
+
+fn record_sse_event_plugin_executions(
+    request_id: &str,
+    records: Vec<PluginExecutionRecord>,
+    out: &mut Vec<PluginExecutionRow>,
+) {
+    let filtered: Vec<PluginExecutionRecord> = records
+        .into_iter()
+        .filter(|rec| !rec.action.eq_ignore_ascii_case("pass") || rec.error.is_some())
+        .collect();
+    if !filtered.is_empty() {
+        record_plugin_executions(request_id, filtered, out);
     }
 }
 
@@ -2929,13 +4117,13 @@ fn prepare_upstream_headers(
     out
 }
 
-fn clean_response_headers(headers: &HeaderMap, was_decompressed: bool) -> HashMap<String, String> {
+fn clean_response_headers(headers: &HeaderMap, was_decompressed: bool) -> HeaderMap {
     let conn_val = headers
         .get(http::header::CONNECTION)
         .and_then(|v| v.to_str().ok());
     let conn_nominated = collect_connection_nominated_headers(conn_val);
 
-    let mut out = HashMap::new();
+    let mut out = HeaderMap::new();
     for (k, v) in headers {
         let lower = k.as_str().to_ascii_lowercase();
         if HOP_BY_HOP_HEADERS.contains(&lower.as_str()) || conn_nominated.contains(&lower) {
@@ -2944,9 +4132,7 @@ fn clean_response_headers(headers: &HeaderMap, was_decompressed: bool) -> HashMa
         if was_decompressed && (lower == "content-encoding" || lower == "content-length") {
             continue;
         }
-        if let Ok(s) = v.to_str() {
-            out.insert(lower, s.to_string());
-        }
+        out.append(k.clone(), v.clone());
     }
     out
 }
@@ -2957,6 +4143,34 @@ fn sanitize_headers_for_log(headers: &HashMap<String, String>) -> HashMap<String
         .filter(|(k, _)| !SENSITIVE_LOG_HEADERS.contains(&k.to_ascii_lowercase().as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+fn sanitize_query_for_log(query: Option<&str>) -> Option<String> {
+    let raw = query?;
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let redacted = raw
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _v)) = pair.split_once('=') {
+                let decoded_key = url::form_urlencoded::parse(k.as_bytes())
+                    .next()
+                    .map(|(dk, _)| dk.into_owned())
+                    .unwrap_or_else(|| k.to_string());
+                let lower = decoded_key.trim().to_ascii_lowercase();
+                if SENSITIVE_QUERY_KEYS.contains(&lower.as_str()) {
+                    format!("{k}=[REDACTED]")
+                } else {
+                    pair.to_string()
+                }
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    Some(redacted)
 }
 
 fn detect_wants_sse(
@@ -2991,7 +4205,7 @@ fn ensure_sse_open(
     response_tx: &mut Option<oneshot::Sender<Response>>,
     sse_tx: &mut Option<mpsc::Sender<Result<Bytes, std::io::Error>>>,
     status: u16,
-    upstream_headers: &HashMap<String, String>,
+    upstream_headers: &HeaderMap,
     cancel: &CancellationToken,
 ) {
     if sse_tx.is_some() {
@@ -3003,20 +4217,19 @@ fn ensure_sse_open(
     let mut builder = Response::builder().status(st);
 
     for (k, v) in upstream_headers {
-        let lower = k.to_ascii_lowercase();
+        let lower = k.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "content-type" | "content-length" | "content-encoding" | "cache-control" | "x-accel-buffering"
+            "content-type"
+                | "content-length"
+                | "content-encoding"
+                | "cache-control"
+                | "x-accel-buffering"
         ) || HOP_BY_HOP_HEADERS.contains(&lower.as_str())
         {
             continue;
         }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(lower.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            builder = builder.header(name, val);
-        }
+        builder = builder.header(k.clone(), v.clone());
     }
 
     builder = builder
@@ -3034,24 +4247,15 @@ fn ensure_sse_open(
     *sse_tx = Some(tx);
 }
 
-fn build_buffered_response(
-    status: u16,
-    headers: &HashMap<String, String>,
-    body: Bytes,
-) -> Response {
+fn build_buffered_response(status: u16, headers: &HeaderMap, body: Bytes) -> Response {
     let st = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder().status(st);
     for (k, v) in headers {
-        let lower = k.to_ascii_lowercase();
+        let lower = k.as_str().to_ascii_lowercase();
         if lower == "content-length" || HOP_BY_HOP_HEADERS.contains(&lower.as_str()) {
             continue;
         }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(lower.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            builder = builder.header(name, val);
-        }
+        builder = builder.header(k.clone(), v.clone());
     }
     builder = builder.header("content-length", body.len().to_string());
     builder
@@ -3070,10 +4274,16 @@ fn build_short_circuit_response(
 
     if let Some(events) = sse_events {
         let mut has_ct = false;
+        let mut has_cache_control = false;
+        let mut has_x_accel = false;
         for (k, v) in headers {
             let lower = k.to_ascii_lowercase();
             if lower == "content-type" {
                 has_ct = true;
+            } else if lower == "cache-control" {
+                has_cache_control = true;
+            } else if lower == "x-accel-buffering" {
+                has_x_accel = true;
             }
             if lower == "content-length" || HOP_BY_HOP_HEADERS.contains(&lower.as_str()) {
                 continue;
@@ -3088,9 +4298,12 @@ fn build_short_circuit_response(
         if !has_ct {
             builder = builder.header("content-type", "text/event-stream; charset=utf-8");
         }
-        builder = builder
-            .header("cache-control", "no-cache")
-            .header("x-accel-buffering", "no");
+        if !has_cache_control {
+            builder = builder.header("cache-control", "no-cache");
+        }
+        if !has_x_accel {
+            builder = builder.header("x-accel-buffering", "no");
+        }
 
         let chunks: Vec<Result<Bytes, std::io::Error>> = events
             .into_iter()
@@ -3120,6 +4333,125 @@ fn build_short_circuit_response(
     builder
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn looks_like_sse_wire_frames(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.starts_with("event:")
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with(": ")
+        || trimmed.starts_with(":\n")
+        || trimmed.starts_with(":\r\n")
+}
+
+fn ensure_sse_wire_termination(bytes: Bytes) -> Bytes {
+    if bytes.is_empty() || bytes.ends_with(b"\n\n") || bytes.ends_with(b"\r\n\r\n") {
+        return bytes;
+    }
+    let mut buf = BytesMut::with_capacity(bytes.len() + 2);
+    buf.extend_from_slice(&bytes);
+    if bytes.ends_with(b"\n") {
+        buf.extend_from_slice(b"\n");
+    } else {
+        buf.extend_from_slice(b"\n\n");
+    }
+    buf.freeze()
+}
+
+fn wrap_non_sse_body_for_open_sse(
+    protocol: Protocol,
+    upstream_path: &str,
+    status: u16,
+    fallback_code: Option<&str>,
+    body: &[u8],
+) -> Bytes {
+    if status >= 400 {
+        terminal_sse_error_frame_from_body(
+            protocol,
+            upstream_path,
+            fallback_code.unwrap_or("upstream_error"),
+            body,
+        )
+    } else {
+        let text = String::from_utf8_lossy(body);
+        SynthesizedSseEvent {
+            event: None,
+            data: text.into_owned(),
+        }
+        .to_wire_bytes()
+    }
+}
+
+fn terminal_sse_error_frame_from_body(
+    protocol: Protocol,
+    upstream_path: &str,
+    fallback_code: &str,
+    body: &[u8],
+) -> Bytes {
+    if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(body) {
+        if let Some(Value::Object(err_map)) = root.get("error") {
+            let mut normalized_err = err_map.clone();
+            let derived_code = normalized_err
+                .get("code")
+                .or_else(|| normalized_err.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_code)
+                .to_string();
+            normalized_err
+                .entry("code".to_string())
+                .or_insert_with(|| json!(derived_code));
+            normalized_err
+                .entry("type".to_string())
+                .or_insert_with(|| json!(derived_code));
+
+            if protocol == Protocol::OpenAi && is_openai_responses_path(upstream_path) {
+                let payload = json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": Value::Object(normalized_err),
+                    }
+                });
+                return SynthesizedSseEvent {
+                    event: Some("response.failed".into()),
+                    data: payload.to_string(),
+                }
+                .to_wire_bytes();
+            }
+
+            let payload = json!({
+                "type": "error",
+                "error": Value::Object(normalized_err),
+            });
+            return SynthesizedSseEvent {
+                event: Some("error".into()),
+                data: payload.to_string(),
+            }
+            .to_wire_bytes();
+        }
+
+        if let Some(err_str) = root.get("error").and_then(Value::as_str) {
+            return terminal_sse_error_frame(protocol, upstream_path, fallback_code, err_str);
+        }
+
+        if let Some(msg) = root.get("message").and_then(Value::as_str) {
+            let code = root
+                .get("code")
+                .or_else(|| root.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_code);
+            return terminal_sse_error_frame(protocol, upstream_path, code, msg);
+        }
+    }
+
+    let text = String::from_utf8_lossy(body);
+    terminal_sse_error_frame(protocol, upstream_path, fallback_code, text.trim())
 }
 
 fn json_error_response(status: StatusCode, code: &str, message: &str) -> Response {

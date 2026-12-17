@@ -55,8 +55,15 @@ pub fn is_daemon_unavailable(err: &anyhow::Error) -> bool {
     err.downcast_ref::<DaemonUnavailableError>().is_some()
 }
 
-/// Percent-encodes a single URL path segment (RFC 3986 unreserved characters preserved).
+/// Percent-encodes a single URL path segment (RFC 3986 unreserved characters preserved,
+/// while encoding dot segments `.` and `..` so URL normalization cannot traverse upward).
 pub fn encode_path_segment(segment: &str) -> String {
+    if segment == "." {
+        return "%2E".to_string();
+    }
+    if segment == ".." {
+        return "%2E%2E".to_string();
+    }
     let mut out = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {
         let is_unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
@@ -68,6 +75,37 @@ pub fn encode_path_segment(segment: &str) -> String {
         }
     }
     out
+}
+
+/// Resolves a path to an absolute, display-friendly path without Windows `\\?\` verbatim prefixes.
+pub fn normalize_display_path(path: &std::path::Path) -> std::path::PathBuf {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    strip_windows_verbatim_prefix(&abs)
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(stripped);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    path.to_path_buf()
 }
 
 /// Authenticated HTTP client targeting Firefly's local Control API (`127.0.0.1`).

@@ -106,8 +106,7 @@ pub fn install_skill(
     let bytes = OFFICIAL_SKILL_MD.as_bytes();
     atomic_write_skill(&dest_path, bytes)?;
 
-    let display_path = fs::canonicalize(&dest_path)
-        .unwrap_or(dest_path)
+    let display_path = crate::client::normalize_display_path(&dest_path)
         .display()
         .to_string();
 

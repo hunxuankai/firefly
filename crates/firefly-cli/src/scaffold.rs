@@ -210,13 +210,17 @@ fn build_tsconfig_json() -> String {
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "lib": ["ES2022"],
+    "baseUrl": ".",
+    "paths": {
+      "@firefly/plugin-sdk": ["./firefly-plugin-sdk.d.ts"]
+    },
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
     "isolatedModules": true,
     "types": []
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "firefly-plugin-sdk.d.ts"]
 }
 "#
     .to_string()
@@ -308,6 +312,7 @@ pub fn scaffold_plugin(opts: &ScaffoldOptions) -> Result<ScaffoldResult> {
         ("src/index.ts", src_index_content),
         ("dist/index.js", dist_index_content.clone()),
         ("index.js", dist_index_content),
+        ("firefly-plugin-sdk.d.ts", firefly_plugins::builtin::SDK_TYPES_DTS.to_string()),
         ("package.json", package_json_content),
         ("tsconfig.json", tsconfig_content),
         ("README.md", readme_content),
@@ -320,8 +325,7 @@ pub fn scaffold_plugin(opts: &ScaffoldOptions) -> Result<ScaffoldResult> {
         created_files.push(rel.to_string());
     }
 
-    let dir_display = fs::canonicalize(&opts.dir)
-        .unwrap_or_else(|_| opts.dir.clone())
+    let dir_display = crate::client::normalize_display_path(&opts.dir)
         .display()
         .to_string();
 

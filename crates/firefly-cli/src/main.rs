@@ -410,11 +410,11 @@ enum SkillCommands {
     /// Install the embedded official Firefly SKILL.md into Claude Code, Agents, or a custom directory.
     Install {
         /// Target agent directory preset (claude -> ~/.claude/skills, agents -> ~/.agents/skills).
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "dest")]
         target: Option<SkillTarget>,
 
         /// Custom parent directory (installs to <dest>/firefly/SKILL.md).
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", conflicts_with = "target")]
         dest: Option<PathBuf>,
     },
 }
@@ -1615,8 +1615,7 @@ async fn cmd_plugin(command: PluginCommands, data_dir: &Path, json_mode: bool) -
             fs::write(&out_path, &bytes)
                 .with_context(|| format!("failed to write {}", out_path.display()))?;
 
-            let display_path = fs::canonicalize(&out_path)
-                .unwrap_or(out_path)
+            let display_path = client::normalize_display_path(&out_path)
                 .display()
                 .to_string();
             if json_mode {
@@ -1716,7 +1715,7 @@ async fn cmd_plugin(command: PluginCommands, data_dir: &Path, json_mode: bool) -
 }
 
 async fn cmd_plugin_validate(path: &Path, data_dir: &Path, json_mode: bool) -> Result<bool> {
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = client::normalize_display_path(path);
     let target_str = target.display().to_string();
 
     let result_val = match ControlClient::from_data_dir(data_dir) {

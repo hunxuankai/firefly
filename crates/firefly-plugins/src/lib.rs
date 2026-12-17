@@ -18,6 +18,10 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
 use firefly_core::config::{AppConfig, SiteConfig};
+use firefly_core::control_api::{
+    PluginAdmin, PluginDetailDto, PluginRepositoryDto, PluginSummaryDto, PluginUpdateStatusDto,
+    PluginValidationDto, PoolMetricsDto, SdkExampleDto,
+};
 use firefly_core::hooks::{
     AttemptDecision, AttemptFailureInput, DEFAULT_HEARTBEAT_INTERVAL_MS,
     DEFAULT_UPSTREAM_IDLE_TIMEOUT_MS, DiagnosticsEnrichment, DiagnosticsInput, HookContextInfo,
@@ -29,15 +33,20 @@ use firefly_core::sse::SseFrame;
 use serde_json::{Map, Value, json};
 
 use crate::bridge::{BridgeDeps, HookBridgeState};
-use crate::builtin::builtin_plugins;
+use crate::builtin::{
+    SDK_TYPES_DTS, builtin_plugins, sdk_example as builtin_sdk_example,
+    sdk_examples as builtin_sdk_examples, sdk_manifest_schema as builtin_sdk_manifest_schema,
+    sdk_overview as builtin_sdk_overview,
+};
 use crate::github::{
     GitHubConfig, GitHubSourceSpec, PluginUpdateStatus, UpdateCoordinator, build_github_client,
     check_updates_async, fetch_plugin_from_github, spawn_background_update_check,
 };
 use crate::manifest::{LoadedPlugin, PluginManifest, PluginSource};
 use crate::package::{
-    PluginSourceMetadata, inspect_zip_package, install_extracted_package, list_backups,
-    pack_plugin_to_zip, read_source_metadata, resolve_rollback_backup, rollback_plugin as fs_rollback_plugin,
+    MAX_UNCOMPRESSED_ZIP_BYTES, PluginSourceMetadata, inspect_zip_package,
+    install_extracted_package, list_backups, pack_plugin_to_zip, read_source_metadata,
+    resolve_rollback_backup, rollback_plugin as fs_rollback_plugin,
 };
 use crate::runtime::{DEFAULT_POOL_SIZE, PoolMetrics, QuickJsPool};
 
@@ -160,10 +169,20 @@ impl PluginManager {
             .clone();
         if let Ok(app_cfg) = self.config.read() {
             if gh_cfg.token.is_none() {
-                gh_cfg.token = app_cfg.github_token.clone();
+                gh_cfg.token = app_cfg
+                    .github_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
             if gh_cfg.proxy_url.is_none() {
-                gh_cfg.proxy_url = app_cfg.default_proxy_url.clone();
+                gh_cfg.proxy_url = app_cfg
+                    .default_proxy_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
         }
         gh_cfg
@@ -1744,6 +1763,400 @@ impl PluginDispatcher for PluginManager {
         }
 
         (heartbeat_ms, idle_timeout_ms)
+    }
+}
+
+fn plugin_source_label(source: PluginSource) -> &'static str {
+    match source {
+        PluginSource::BuiltIn => "builtin",
+        PluginSource::Local => "local",
+        PluginSource::GitHub => "github",
+    }
+}
+
+fn is_semver_newer(current: &str, latest: &str) -> bool {
+    let parse_clean = |s: &str| {
+        let trimmed = s.trim();
+        let stripped = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        semver::Version::parse(stripped).ok()
+    };
+    match (parse_clean(current), parse_clean(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+fn update_status_to_dto(status: PluginUpdateStatus) -> PluginUpdateStatusDto {
+    PluginUpdateStatusDto {
+        plugin_id: status.plugin_id,
+        current_version: status.current_version,
+        latest_version: status.latest_version,
+        has_update: status.has_update,
+        checking: status.checking,
+        checked_at: status.checked_at,
+        download_url: status.download_url,
+        error: status.error,
+    }
+}
+
+impl PluginManager {
+    fn to_summary_dto(&self, plugin: &LoadedPlugin) -> PluginSummaryDto {
+        let id = &plugin.manifest.id;
+        let (enabled, global_config) = {
+            let cfg = self
+                .config
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let enabled = !cfg.disabled_plugins.iter().any(|p| p == id);
+            let global_config = cfg.plugin_configs.get(id).cloned();
+            (enabled, global_config)
+        };
+
+        let backups = self.list_plugin_backups(id).unwrap_or_default();
+        let checking = self.update_coordinator.is_in_flight(id);
+        let cached_row = self.deps.db.get_update_cache(id).ok().flatten();
+        let update_status = match cached_row {
+            Some(row) => {
+                let has_update = row
+                    .latest_version
+                    .as_deref()
+                    .is_some_and(|lat| is_semver_newer(&plugin.manifest.version, lat));
+                Some(PluginUpdateStatusDto {
+                    plugin_id: id.clone(),
+                    current_version: plugin.manifest.version.clone(),
+                    latest_version: row.latest_version,
+                    has_update,
+                    checking,
+                    checked_at: Some(row.checked_at),
+                    download_url: row.download_url,
+                    error: row.error,
+                })
+            }
+            None if checking => Some(PluginUpdateStatusDto {
+                plugin_id: id.clone(),
+                current_version: plugin.manifest.version.clone(),
+                latest_version: None,
+                has_update: false,
+                checking: true,
+                checked_at: None,
+                download_url: None,
+                error: None,
+            }),
+            None => None,
+        };
+
+        let repository = plugin.manifest.repository.as_ref().map(|r| PluginRepositoryDto {
+            repo_type: r.repo_type.clone(),
+            repo: r.repo.clone(),
+            subdir: r.subdir.clone(),
+        });
+
+        PluginSummaryDto {
+            id: plugin.manifest.id.clone(),
+            version: plugin.manifest.version.clone(),
+            name: plugin.manifest.name.clone(),
+            display_name: plugin.manifest.display_name.clone(),
+            description: plugin.manifest.description.clone(),
+            author: plugin.manifest.author.clone(),
+            tags: plugin.manifest.tags.clone(),
+            protocols: plugin.manifest.protocols.clone(),
+            hooks: plugin.manifest.hooks.clone(),
+            permissions: plugin.manifest.permissions.clone(),
+            source: plugin_source_label(plugin.source).to_string(),
+            builtin_override: plugin.builtin_override,
+            enabled,
+            repository,
+            config_schema: plugin.manifest.config_schema.clone(),
+            default_config: plugin.manifest.default_config.clone(),
+            global_config,
+            has_readme: plugin.readme.is_some(),
+            backups,
+            update_status,
+        }
+    }
+
+    fn to_detail_dto(&self, plugin: &LoadedPlugin) -> PluginDetailDto {
+        PluginDetailDto {
+            summary: self.to_summary_dto(plugin),
+            readme: plugin.readme.clone(),
+        }
+    }
+
+    async fn validate_plugin_path(&self, path: &Path) -> Result<PluginValidationDto> {
+        if !path.exists() {
+            return Ok(PluginValidationDto {
+                valid: false,
+                manifest: None,
+                errors: vec![format!("Path does not exist: {}", path.display())],
+                warnings: Vec::new(),
+            });
+        }
+
+        if path.is_file() {
+            let meta = fs::metadata(path)
+                .with_context(|| format!("failed to inspect file {}", path.display()))?;
+            if meta.len() > MAX_UNCOMPRESSED_ZIP_BYTES {
+                return Ok(PluginValidationDto {
+                    valid: false,
+                    manifest: None,
+                    errors: vec![format!(
+                        "ZIP file exceeds maximum allowed size of {MAX_UNCOMPRESSED_ZIP_BYTES} bytes"
+                    )],
+                    warnings: Vec::new(),
+                });
+            }
+            let bytes = fs::read(path)
+                .with_context(|| format!("failed to read ZIP file {}", path.display()))?;
+            let pkg = match inspect_zip_package(&bytes, VERSION) {
+                Ok(pkg) => pkg,
+                Err(err) => {
+                    return Ok(PluginValidationDto {
+                        valid: false,
+                        manifest: None,
+                        errors: vec![format!("{err:#}")],
+                        warnings: Vec::new(),
+                    });
+                }
+            };
+
+            let manifest_val = serde_json::to_value(&pkg.manifest).ok();
+            let mut warnings = Vec::new();
+            if pkg.readme.is_none() {
+                warnings.push("README.md is missing from plugin package".to_string());
+            }
+            if pkg.manifest.hooks.is_empty() {
+                warnings.push(
+                    "manifest.hooks is empty; plugin will not be invoked for any lifecycle hook"
+                        .to_string(),
+                );
+            }
+
+            let mut errors = Vec::new();
+            if let Err(err) = self.validate_plugin_source(&pkg.manifest, &pkg.code).await {
+                errors.push(format!("{err:#}"));
+            }
+
+            return Ok(PluginValidationDto {
+                valid: errors.is_empty(),
+                manifest: manifest_val,
+                errors,
+                warnings,
+            });
+        }
+
+        if !path.is_dir() {
+            return Ok(PluginValidationDto {
+                valid: false,
+                manifest: None,
+                errors: vec![format!(
+                    "Path is neither a directory nor a ZIP file: {}",
+                    path.display()
+                )],
+                warnings: Vec::new(),
+            });
+        }
+
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+
+        let manifest_path = path.join("manifest.json");
+        let parsed_manifest: Option<PluginManifest> = match fs::read_to_string(&manifest_path) {
+            Ok(raw) => match serde_json::from_str::<PluginManifest>(&raw) {
+                Ok(m) => {
+                    if let Err(err) = m.validate(VERSION) {
+                        errors.push(format!("{err:#}"));
+                    }
+                    Some(m)
+                }
+                Err(err) => {
+                    errors.push(format!("Failed to parse manifest.json: {err}"));
+                    None
+                }
+            },
+            Err(err) => {
+                errors.push(format!(
+                    "Missing or unreadable {}: {err}",
+                    manifest_path.display()
+                ));
+                None
+            }
+        };
+
+        let dist_index = path.join("dist").join("index.js");
+        let root_index = path.join("index.js");
+        let code_path = if dist_index.is_file() {
+            Some(dist_index)
+        } else if root_index.is_file() {
+            Some(root_index)
+        } else {
+            errors.push("Missing plugin bundle: expected dist/index.js or index.js".to_string());
+            None
+        };
+
+        let code = match code_path {
+            Some(ref p) => match fs::read_to_string(p) {
+                Ok(c) if c.trim().is_empty() => {
+                    errors.push(format!("Plugin bundle {} is empty", p.display()));
+                    None
+                }
+                Ok(c) => Some(c),
+                Err(err) => {
+                    errors.push(format!("Failed to read {}: {err}", p.display()));
+                    None
+                }
+            },
+            None => None,
+        };
+
+        if !path.join("README.md").is_file() && !path.join("readme.md").is_file() {
+            warnings.push("README.md is missing from plugin directory".to_string());
+        }
+
+        if let Some(ref manifest) = parsed_manifest {
+            if manifest.hooks.is_empty() {
+                warnings.push(
+                    "manifest.hooks is empty; plugin will not be invoked for any lifecycle hook"
+                        .to_string(),
+                );
+            }
+            if let Some(dir_name) = path.file_name().and_then(|n| n.to_str())
+                && dir_name != manifest.id
+            {
+                warnings.push(format!(
+                    "Directory name '{}' differs from manifest.id '{}'",
+                    dir_name, manifest.id
+                ));
+            }
+        }
+
+        if let (Some(manifest), Some(code)) = (&parsed_manifest, &code)
+            && let Err(err) = self.pool.validate_plugin_code(&manifest.id, code).await
+        {
+            errors.push(format!("QuickJS sandbox validation failed: {err:#}"));
+        }
+
+        Ok(PluginValidationDto {
+            valid: errors.is_empty(),
+            manifest: parsed_manifest
+                .as_ref()
+                .and_then(|m| serde_json::to_value(m).ok()),
+            errors,
+            warnings,
+        })
+    }
+}
+
+#[async_trait]
+impl PluginAdmin for PluginManager {
+    fn list_plugins(&self) -> Vec<PluginSummaryDto> {
+        PluginManager::list_plugins(self)
+            .iter()
+            .map(|p| self.to_summary_dto(p))
+            .collect()
+    }
+
+    fn get_plugin(&self, id: &str) -> Option<PluginDetailDto> {
+        PluginManager::get_plugin(self, id).map(|p| self.to_detail_dto(&p))
+    }
+
+    fn pool_metrics(&self) -> PoolMetricsDto {
+        let m = PluginManager::pool_metrics(self);
+        PoolMetricsDto {
+            pool_size: m.pool_size,
+            active_workers: m.active_workers,
+            total_invocations: m.total_invocations,
+            rotations: m.rotations,
+            timeouts: m.timeouts,
+            errors: m.errors,
+        }
+    }
+
+    async fn reload_all(&self) -> Result<usize> {
+        PluginManager::reload_all(self)?;
+        Ok(PluginManager::list_plugins(self).len())
+    }
+
+    async fn reload_plugin(&self, id: &str) -> Result<PluginSummaryDto> {
+        PluginManager::reload_plugin(self, id)?;
+        let loaded = PluginManager::get_plugin(self, id)
+            .ok_or_else(|| anyhow!("plugin '{id}' not found after reload"))?;
+        Ok(self.to_summary_dto(&loaded))
+    }
+
+    async fn export_plugin_zip(&self, id: &str) -> Result<(String, Vec<u8>)> {
+        let plugin = PluginManager::get_plugin(self, id)
+            .ok_or_else(|| anyhow!("plugin '{id}' not found"))?;
+        let bytes = pack_plugin_to_zip(&plugin)?;
+        let filename = format!("{}-{}.zip", plugin.manifest.id, plugin.manifest.version);
+        Ok((filename, bytes))
+    }
+
+    async fn install_from_zip(
+        &self,
+        zip_bytes: Vec<u8>,
+        overwrite: bool,
+    ) -> Result<PluginSummaryDto> {
+        let loaded = PluginManager::install_from_zip(self, &zip_bytes, overwrite).await?;
+        Ok(self.to_summary_dto(&loaded))
+    }
+
+    async fn install_from_github(
+        &self,
+        spec: &str,
+        overwrite: bool,
+    ) -> Result<PluginSummaryDto> {
+        let loaded = PluginManager::install_from_github(self, spec, overwrite).await?;
+        Ok(self.to_summary_dto(&loaded))
+    }
+
+    async fn check_updates(&self, force: bool, blocking: bool) -> Vec<PluginUpdateStatusDto> {
+        let statuses = if blocking {
+            PluginManager::check_updates(self, force).await
+        } else {
+            self.trigger_background_update_check(force)
+        };
+        statuses.into_iter().map(update_status_to_dto).collect()
+    }
+
+    async fn update_plugin(&self, id: &str) -> Result<PluginSummaryDto> {
+        let loaded = self.update_plugin_from_github(id).await?;
+        Ok(self.to_summary_dto(&loaded))
+    }
+
+    async fn rollback_plugin(
+        &self,
+        id: &str,
+        version: Option<&str>,
+    ) -> Result<PluginSummaryDto> {
+        let loaded = PluginManager::rollback_plugin(self, id, version).await?;
+        Ok(self.to_summary_dto(&loaded))
+    }
+
+    async fn validate_plugin_dir_or_zip(&self, path: &Path) -> Result<PluginValidationDto> {
+        self.validate_plugin_path(path).await
+    }
+
+    fn sdk_overview(&self) -> Value {
+        builtin_sdk_overview()
+    }
+
+    fn sdk_types(&self) -> String {
+        SDK_TYPES_DTS.to_string()
+    }
+
+    fn sdk_manifest_schema(&self) -> Value {
+        builtin_sdk_manifest_schema()
+    }
+
+    fn sdk_examples(&self) -> Vec<SdkExampleDto> {
+        builtin_sdk_examples()
+    }
+
+    fn sdk_example(&self, id: &str) -> Option<SdkExampleDto> {
+        builtin_sdk_example(id)
     }
 }
 

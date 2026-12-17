@@ -2,8 +2,11 @@
   "name": "firefly-workspace",
   "private": true,
   "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "check": "node scripts/check-all.mjs",
     "build:plugins": "node packages/plugin-sdk/scripts/build-plugins.mjs",
     "build:ui": "pnpm --dir ui build",
+    "build:release": "node scripts/build-release.mjs",
     "test:ui": "pnpm --dir ui test",
     "test:plugins": "pnpm --dir packages/plugin-sdk test",
     "icons:generate": "node scripts/generate-icons.mjs"

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -57,7 +57,19 @@ export function LogsPage({ api, sites, onNotify }: LogsPageProps) {
   const [replayDryRun, setReplayDryRun] = useState(true);
   const [replayResult, setReplayResult] = useState<ReplayResponse | null>(null);
 
+  // Monotonic request counters to discard stale out-of-order responses
+  const logsRequestSeqRef = useRef(0);
+  const traceRequestSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      logsRequestSeqRef.current += 1;
+      traceRequestSeqRef.current += 1;
+    };
+  }, []);
+
   const fetchLogs = useCallback(async () => {
+    const reqSeq = ++logsRequestSeqRef.current;
     setLoading(true);
     try {
       const parsedStatus =
@@ -72,37 +84,51 @@ export function LogsPage({ api, sites, onNotify }: LogsPageProps) {
         session: sessionFilter.trim() || undefined,
         limit: 150,
       });
+      if (reqSeq !== logsRequestSeqRef.current) return;
       setLogs(items);
     } catch (err: unknown) {
+      if (reqSeq !== logsRequestSeqRef.current) return;
       onNotify(
         `加载请求日志失败：${err instanceof Error ? err.message : String(err)}`,
         "error"
       );
     } finally {
-      setLoading(false);
+      if (reqSeq === logsRequestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [api, siteFilter, protocolFilter, statusFilter, retriedOnly, sessionFilter, onNotify]);
 
   useEffect(() => {
-    void fetchLogs();
+    const timer = window.setTimeout(() => {
+      void fetchLogs();
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [fetchLogs]);
 
   const openTrace = async (reqId: string) => {
+    const reqSeq = ++traceRequestSeqRef.current;
     setSelectedId(reqId);
     setTrace(null);
     setReplayResult(null);
     setTraceLoading(true);
     try {
       const data = await api.getLogTrace(reqId);
+      if (reqSeq !== traceRequestSeqRef.current) return;
       setTrace(data);
     } catch (err: unknown) {
+      if (reqSeq !== traceRequestSeqRef.current) return;
       onNotify(
         `加载请求轨迹失败：${err instanceof Error ? err.message : String(err)}`,
         "error"
       );
       setSelectedId(null);
     } finally {
-      setTraceLoading(false);
+      if (reqSeq === traceRequestSeqRef.current) {
+        setTraceLoading(false);
+      }
     }
   };
 
@@ -350,8 +376,10 @@ export function LogsPage({ api, sites, onNotify }: LogsPageProps) {
               <button
                 type="button"
                 onClick={() => {
+                  traceRequestSeqRef.current += 1;
                   setSelectedId(null);
                   setTrace(null);
+                  setTraceLoading(false);
                   setReplayResult(null);
                 }}
                 className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { SchemaForm } from "../components/SchemaForm";
@@ -204,5 +205,75 @@ describe("SchemaForm", () => {
     fireEvent.change(statusInput2, { target: { value: "abc" } });
     fireEvent.keyDown(statusInput2, { key: "Enter" });
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("supports incremental decimal drafts ('1.' -> '1.5'), leading '-', and backspacing non-nullable integers with clean blur snap-back", () => {
+    const observed: Array<Record<string, unknown>> = [];
+
+    function ControlledWrapper() {
+      const [val, setVal] = useState<Record<string, unknown>>({
+        baseDelayMs: 3000,
+        backoffMultiplier: 2,
+      });
+      return (
+        <SchemaForm
+          schema={autoRetrySchema}
+          value={val}
+          onChange={(next) => {
+            observed.push(next);
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    render(<ControlledWrapper />);
+
+    // 1. Float input: typing "1." preserves the decimal point draft, then "1.5" emits 1.5
+    const floatInput = screen.getByLabelText("指数退避倍数");
+    expect(floatInput).toHaveValue("2");
+
+    fireEvent.change(floatInput, { target: { value: "1." } });
+    expect(floatInput).toHaveValue("1.");
+    expect(observed).toHaveLength(0);
+
+    fireEvent.change(floatInput, { target: { value: "1.5" } });
+    expect(floatInput).toHaveValue("1.5");
+    expect(observed[observed.length - 1]).toEqual(
+      expect.objectContaining({ backoffMultiplier: 1.5 })
+    );
+
+    fireEvent.blur(floatInput);
+    expect(floatInput).toHaveValue("1.5");
+
+    // 2. Non-nullable integer input: backspacing all digits clears the draft and snaps back on blur
+    const intInput = screen.getByLabelText("基础重试等待（毫秒）");
+    expect(intInput).toHaveValue("3000");
+
+    const countBeforeClear = observed.length;
+    fireEvent.change(intInput, { target: { value: "" } });
+    expect(intInput).toHaveValue("");
+    expect(observed).toHaveLength(countBeforeClear);
+
+    fireEvent.blur(intInput);
+    expect(intInput).toHaveValue("3000");
+
+    // 3. Leading "-" draft works and snaps back if left incomplete on blur, or commits when completed
+    fireEvent.change(intInput, { target: { value: "-" } });
+    expect(intInput).toHaveValue("-");
+    expect(observed).toHaveLength(countBeforeClear);
+
+    fireEvent.blur(intInput);
+    expect(intInput).toHaveValue("3000");
+
+    fireEvent.change(intInput, { target: { value: "" } });
+    expect(intInput).toHaveValue("");
+    fireEvent.change(intInput, { target: { value: "750" } });
+    expect(intInput).toHaveValue("750");
+    expect(observed[observed.length - 1]).toEqual(
+      expect.objectContaining({ baseDelayMs: 750 })
+    );
+    fireEvent.blur(intInput);
+    expect(intInput).toHaveValue("750");
   });
 });

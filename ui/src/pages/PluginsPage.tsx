@@ -68,6 +68,17 @@ export function PluginsPage({
   const [installingGithub, setInstallingGithub] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const hasLoadedRef = useRef(false);
+  const onPluginsChangedRef = useRef(onPluginsChanged);
+
+  useEffect(() => {
+    onPluginsChangedRef.current = onPluginsChanged;
+  }, [onPluginsChanged]);
+
+  useEffect(() => {
+    if (!hasLoadedRef.current) return;
+    onPluginsChangedRef.current?.(plugins);
+  }, [plugins]);
 
   const mergeUpdateStatuses = (updates: PluginUpdateStatusDto[]) => {
     if (!updates || updates.length === 0) return;
@@ -88,9 +99,9 @@ export function PluginsPage({
       .listPlugins()
       .then((list) => {
         if (!alive) return;
+        hasLoadedRef.current = true;
         setPlugins(list);
         setLoading(false);
-        onPluginsChanged?.(list);
       })
       .catch((err: unknown) => {
         if (!alive) return;
@@ -155,13 +166,12 @@ export function PluginsPage({
   };
 
   const replacePluginInState = (updated: PluginSummaryDto) => {
+    hasLoadedRef.current = true;
     setPlugins((prev) => {
       const exists = prev.some((p) => p.id === updated.id);
-      const next = exists
+      return exists
         ? prev.map((p) => (p.id === updated.id ? updated : p))
         : [...prev, updated];
-      onPluginsChanged?.(next);
-      return next;
     });
   };
 
@@ -295,7 +305,7 @@ export function PluginsPage({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       onNotify(`已导出 ${filename}`, "success");
     } catch (err: unknown) {
       onNotify(

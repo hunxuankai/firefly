@@ -191,6 +191,7 @@ export function SchemaForm({
   compact = false,
 }: SchemaFormProps) {
   const formId = useId();
+  const [numericDrafts, setNumericDrafts] = useState<Record<string, string>>({});
   const properties = schema?.properties ?? {};
   const keys = Object.keys(properties);
 
@@ -206,6 +207,15 @@ export function SchemaForm({
     onChange({
       ...value,
       [key]: nextVal,
+    });
+  };
+
+  const clearNumericDraft = (key: string) => {
+    setNumericDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
     });
   };
 
@@ -307,8 +317,10 @@ export function SchemaForm({
 
         // 3. Number / Integer (with nullable support)
         if (kind === "integer" || kind === "number") {
-          const displayVal =
+          const committedDisplay =
             rawVal === null || rawVal === undefined ? "" : String(rawVal);
+          const displayVal =
+            key in numericDrafts ? numericDrafts[key] : committedDisplay;
           return (
             <div key={key} className="space-y-1">
               <div className="flex items-center justify-between gap-2">
@@ -337,30 +349,41 @@ export function SchemaForm({
                   value={displayVal}
                   placeholder={nullable ? "留空表示 null（无上限）" : undefined}
                   onChange={(e) => {
-                    const txt = e.target.value.trim();
+                    const rawText = e.target.value;
+                    setNumericDrafts((prev) => ({ ...prev, [key]: rawText }));
+                    const txt = rawText.trim();
                     if (txt === "") {
                       if (nullable) {
                         updateKey(key, null);
                       }
                       return;
                     }
-                    const parsed =
-                      kind === "integer"
-                        ? /^-?\d+$/.test(txt)
-                          ? Number.parseInt(txt, 10)
-                          : Number.NaN
-                        : Number(txt);
-                    if (!Number.isFinite(parsed)) {
+                    if (kind === "integer") {
+                      if (/^-?\d+$/.test(txt)) {
+                        const parsed = Number.parseInt(txt, 10);
+                        if (Number.isFinite(parsed)) {
+                          updateKey(key, parsed);
+                        }
+                      }
                       return;
                     }
-                    updateKey(key, parsed);
+                    if (/^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(txt)) {
+                      const parsed = Number.parseFloat(txt);
+                      if (Number.isFinite(parsed)) {
+                        updateKey(key, parsed);
+                      }
+                    }
                   }}
+                  onBlur={() => clearNumericDraft(key)}
                   className="h-8 flex-1 rounded-md border border-zinc-200 bg-white px-2.5 font-mono text-xs text-zinc-900 tabular-nums placeholder:font-sans placeholder:text-zinc-400 focus:border-amber-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700/80 dark:bg-[#0e1117] dark:text-zinc-100 dark:placeholder:text-zinc-500"
                 />
                 {nullable && rawVal !== null && rawVal !== undefined && !disabled && (
                   <button
                     type="button"
-                    onClick={() => updateKey(key, null)}
+                    onClick={() => {
+                      clearNumericDraft(key);
+                      updateKey(key, null);
+                    }}
                     className="h-8 rounded-md border border-zinc-200 px-2 text-[11px] text-zinc-500 hover:border-amber-500/40 hover:text-amber-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:text-amber-300"
                   >
                     清空

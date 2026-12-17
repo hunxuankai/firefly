@@ -188,16 +188,18 @@ export class FireflyApiClient {
       let code = `http_${res.status}`;
       let message = `请求失败 (HTTP ${res.status})`;
       let details: unknown;
-      try {
-        const errJson = (await res.json()) as Partial<ApiErrorEnvelope>;
-        if (errJson.error) {
-          code = errJson.error.code || code;
-          message = errJson.error.message || message;
-          details = errJson.error.details;
-        }
-      } catch {
-        const text = await res.text().catch(() => "");
-        if (text.trim()) {
+      const text = await res.text().catch(() => "");
+      if (text.trim()) {
+        try {
+          const errJson = JSON.parse(text) as Partial<ApiErrorEnvelope>;
+          if (errJson && typeof errJson === "object" && errJson.error) {
+            code = errJson.error.code || code;
+            message = errJson.error.message || message;
+            details = errJson.error.details;
+          } else {
+            message = text.trim();
+          }
+        } catch {
           message = text.trim();
         }
       }

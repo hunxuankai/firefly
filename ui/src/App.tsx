@@ -69,6 +69,14 @@ export function App({ api = defaultApiClient }: AppProps) {
   const pluginUpdateListenersRef = useRef<
     Set<(ev: LivePluginUpdateCheckEvent) => void>
   >(new Set());
+  const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearDisconnectTimer = useCallback(() => {
+    if (disconnectTimerRef.current !== null) {
+      clearTimeout(disconnectTimerRef.current);
+      disconnectTimerRef.current = null;
+    }
+  }, []);
 
   const notify: NotifyFn = useCallback((message: string, kind: ToastKind = "info") => {
     const id = toastIdRef.current++;
@@ -128,15 +136,17 @@ export function App({ api = defaultApiClient }: AppProps) {
       setActiveSiteId(sitesRes.activeSiteId);
       setProxyUrl(sitesRes.proxyUrl || info.proxyUrl);
       setPlugins(pluginList);
+      clearDisconnectTimer();
       setConnected(true);
       setConnectionError(null);
     } catch (err: unknown) {
+      clearDisconnectTimer();
       setConnected(false);
       setConnectionError(
         err instanceof Error ? err.message : "无法连接到本地 Firefly Control API"
       );
     }
-  }, [api]);
+  }, [api, clearDisconnectTimer]);
 
   // Initial bootstrap
   useEffect(() => {
@@ -148,8 +158,17 @@ export function App({ api = defaultApiClient }: AppProps) {
     const unsubscribe = api.subscribeLiveStream({
       onConnectionChange: (isUp) => {
         if (isUp) {
+          clearDisconnectTimer();
           setConnected(true);
           setConnectionError(null);
+        } else if (disconnectTimerRef.current === null) {
+          disconnectTimerRef.current = setTimeout(() => {
+            disconnectTimerRef.current = null;
+            setConnected(false);
+            setConnectionError(
+              (prev) => prev ?? "实时事件流已断开，正在尝试重新连接"
+            );
+          }, 2500);
         }
       },
       onSnapshot: (snap) => {
@@ -210,8 +229,11 @@ export function App({ api = defaultApiClient }: AppProps) {
       },
     });
 
-    return unsubscribe;
-  }, [api, refreshMetrics]);
+    return () => {
+      clearDisconnectTimer();
+      unsubscribe();
+    };
+  }, [api, refreshMetrics, clearDisconnectTimer]);
 
   // Periodic lightweight metrics refresh while viewing Live tab
   useEffect(() => {

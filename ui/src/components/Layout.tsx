@@ -12,6 +12,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { NavTab, ThemeMode } from "../types";
+import { BrandLogo } from "./BrandLogo";
 
 export interface LayoutProps {
   activeTab: NavTab;
@@ -58,29 +59,7 @@ export function Layout({
       <aside className="flex w-56 shrink-0 flex-col border-r border-zinc-200/90 bg-white dark:border-[#1f2430] dark:bg-[#10131a]">
         {/* Brand Header */}
         <div className="flex items-center gap-2.5 border-b border-zinc-200/80 px-4 py-3.5 dark:border-[#1f2430]">
-          <div className="relative flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-amber-400 via-amber-500 to-orange-500 shadow-[0_0_16px_rgba(245,158,11,0.38)]">
-            <svg
-              viewBox="0 0 24 24"
-              className="h-4.5 w-4.5 text-zinc-950"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.1"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M12 3v3" />
-              <path d="M5.6 5.6l2.1 2.1" />
-              <path d="M18.4 5.6l-2.1 2.1" />
-              <circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none" />
-              <path d="M8.5 16.5c1 2.2 2.2 3.5 3.5 3.5s2.5-1.3 3.5-3.5" />
-            </svg>
-            {retryingCount > 0 && (
-              <span
-                className="firefly-glow-dot absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-amber-300 ring-2 ring-white dark:ring-[#10131a]"
-                title={`当前有 ${retryingCount} 个请求正在自动重试`}
-              />
-            )}
-          </div>
+          <BrandLogo retryingCount={retryingCount} />
           <div className="min-w-0 flex-1">
             <div className="flex items-baseline gap-1.5">
               <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">

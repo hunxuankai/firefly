@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="ff-app-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1A2030"/>
+      <stop offset="55%" stop-color="#111520"/>
+      <stop offset="100%" stop-color="#090B10"/>
+    </linearGradient>
+    <linearGradient id="ff-app-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A" stop-opacity="0.38"/>
+      <stop offset="45%" stop-color="#F59E0B" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0.28"/>
+    </linearGradient>
+    <radialGradient id="ff-app-aura" cx="50%" cy="56%" r="44%">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#EA580C" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#EA580C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ff-app-wing-l" x1="15%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="45%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="ff-app-wing-r" x1="85%" y1="10%" x2="10%" y2="90%">
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="45%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="ff-app-tail" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="38%" stop-color="#FDE047"/>
+      <stop offset="78%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="ff-app-core" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#FEF08A"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  </defs>
+  <rect x="20" y="20" width="472" height="472" rx="116" fill="url(#ff-app-bg)"/>
+  <circle cx="256" cy="284" r="196" fill="url(#ff-app-aura)"/>
+  <rect x="23" y="23" width="466" height="466" rx="113" fill="none" stroke="url(#ff-app-rim)" stroke-width="5"/>
+  <path d="M 256 108 C 272 130, 276 154, 256 172 C 236 154, 240 130, 256 108 Z" fill="url(#ff-app-core)"/>
+  <path d="M 238 206 C 206 146, 140 118, 92 134 C 76 139, 74 158, 86 176 C 118 222, 180 246, 232 238 Z" fill="url(#ff-app-wing-l)"/>
+  <path d="M 232 212 C 204 166, 152 142, 106 148 C 134 188, 182 214, 228 224 Z" fill="#FFFBEB" opacity="0.35"/>
+  <path d="M 274 206 C 306 146, 372 118, 420 134 C 436 139, 438 158, 426 176 C 394 222, 332 246, 280 238 Z" fill="url(#ff-app-wing-r)"/>
+  <path d="M 280 212 C 308 166, 360 142, 406 148 C 378 188, 330 214, 284 224 Z" fill="#FFFBEB" opacity="0.35"/>
+  <path d="M 256 218 C 288 218, 310 248, 308 290 C 305 342, 278 388, 256 404 C 234 388, 207 342, 204 290 C 202 248, 224 218, 256 218 Z" fill="url(#ff-app-tail)"/>
+  <path d="M 256 244 C 275 244, 288 264, 286 294 C 284 326, 268 356, 256 368 C 244 356, 228 326, 226 294 C 224 264, 237 244, 256 244 Z" fill="url(#ff-app-core)"/>
+</svg>

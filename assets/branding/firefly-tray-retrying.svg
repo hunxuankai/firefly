@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="ff-tray-r-wing-l" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="48%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="ff-tray-r-wing-r" x1="90%" y1="10%" x2="10%" y2="90%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="48%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="ff-tray-r-tail" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="42%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="ff-tray-r-core" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="65%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(256 256) scale(1.28) translate(-256 -256)">
+    <path d="M 256 106 C 273 129, 277 154, 256 173 C 235 154, 239 129, 256 106 Z" fill="#F59E0B" stroke="#B45309" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M 238 206 C 206 146, 140 118, 92 134 C 76 139, 74 158, 86 176 C 118 222, 180 246, 232 238 Z" fill="url(#ff-tray-r-wing-l)" stroke="#B45309" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M 274 206 C 306 146, 372 118, 420 134 C 436 139, 438 158, 426 176 C 394 222, 332 246, 280 238 Z" fill="url(#ff-tray-r-wing-r)" stroke="#B45309" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M 256 218 C 290 218, 312 248, 310 292 C 307 344, 279 390, 256 406 C 233 390, 205 344, 202 292 C 200 248, 222 218, 256 218 Z" fill="url(#ff-tray-r-tail)" stroke="#B45309" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M 256 246 C 275 246, 287 266, 285 295 C 283 326, 268 355, 256 367 C 244 355, 229 326, 227 295 C 225 266, 237 246, 256 246 Z" fill="url(#ff-tray-r-core)"/>
+  </g>
+  <!-- Retrying status badge nestled cleanly in open bottom-right negative space -->
+  <circle cx="412" cy="412" r="88" fill="#18181B" opacity="0.88"/>
+  <circle cx="412" cy="412" r="66" fill="#EF4444"/>
+  <circle cx="412" cy="412" r="24" fill="#FEF2F2"/>
+</svg>

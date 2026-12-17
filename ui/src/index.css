@@ -1,0 +1,95 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --ff-bg: #f6f7f9;
+    --ff-surface: #ffffff;
+    --ff-surface-subtle: #f1f3f6;
+    --ff-border: #e4e6eb;
+    --ff-text: #18181b;
+    --ff-muted: #71717a;
+    --ff-amber: #f59e0b;
+  }
+
+  .dark {
+    color-scheme: dark;
+    --ff-bg: #0c0e12;
+    --ff-surface: #13161c;
+    --ff-surface-subtle: #191d26;
+    --ff-border: #242936;
+    --ff-text: #f4f4f5;
+    --ff-muted: #94a3b8;
+    --ff-amber: #fbbf24;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--ff-bg);
+    color: var(--ff-text);
+    font-family:
+      "Inter",
+      "PingFang SC",
+      "Microsoft YaHei UI",
+      "Segoe UI",
+      system-ui,
+      -apple-system,
+      sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family:
+      "JetBrains Mono",
+      "Cascadia Code",
+      "SFMono-Regular",
+      Consolas,
+      monospace;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes firefly-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);
+  }
+}
+
+.firefly-glow-dot {
+  animation: firefly-pulse 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Crisp custom scrollbars for desktop console density */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.3);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.5);
+}

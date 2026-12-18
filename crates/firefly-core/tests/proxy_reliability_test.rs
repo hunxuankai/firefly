@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
 use bytes::Bytes;
+use firefly_core::client_source::{HeaderOnlyClientSourceResolver, TERMINAL_HEADER_NAME};
 use firefly_core::config::{AppConfig, AuthMode, SiteConfig};
 use firefly_core::db::{Database, LogQueryFilter};
 use firefly_core::hooks::{
@@ -21,7 +22,7 @@ use firefly_core::hooks::{
     RequestHookInput, ResponseBodyAction, ResponseHeadersAction, SseEventAction,
     SynthesizedSseEvent,
 };
-use firefly_core::live::LiveStateManager;
+use firefly_core::live::{LiveEvent, LiveStateManager};
 use firefly_core::proxy::{ProxyState, SiteClientPool, router as proxy_router};
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
@@ -79,6 +80,8 @@ async fn spawn_proxy(
         db,
         live,
         dispatcher,
+        proxy_local_addr: None,
+        client_resolver: Arc::new(HeaderOnlyClientSourceResolver),
     };
     let (url, _) = spawn_server(proxy_router(state.clone())).await;
     (url, state, dir)
@@ -1928,4 +1931,142 @@ async fn sse_probe_retry_budget_exhaustion_forwards_real_upstream_error_frame() 
     assert_eq!(logs[0].status, Some(200));
     assert_eq!(logs[0].error_code.as_deref(), Some("overloaded_error"));
 }
+
+// ============================================================================
+// 15. Explicit X-Firefly-Terminal attribution & upstream header stripping
+// ============================================================================
+
+#[tokio::test]
+async fn proxy_records_explicit_terminal_header_and_strips_it_before_upstream() {
+    let seen_headers: Arc<tokio::sync::Mutex<Vec<Vec<String>>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let upstream_app = Router::new().route(
+        "/v1/messages",
+        post({
+            let seen_headers = seen_headers.clone();
+            move |headers: HeaderMap| {
+                let seen_headers = seen_headers.clone();
+                async move {
+                    let names: Vec<String> = headers
+                        .keys()
+                        .map(|k| k.as_str().to_ascii_lowercase())
+                        .collect();
+                    seen_headers.lock().await.push(names);
+                    (StatusCode::OK, axum::Json(json!({ "ok": true })))
+                }
+            }
+        }),
+    );
+
+    let (upstream_url, _) = spawn_server(upstream_app).await;
+    let mut cfg = AppConfig::default();
+    cfg.sites.push(make_site(
+        "term-site",
+        &upstream_url,
+        AuthMode::Passthrough,
+        None,
+    ));
+    cfg.active_site_id = Some("term-site".into());
+
+    let (proxy_url, state, _dir) = spawn_proxy(cfg, Arc::new(NoopDispatcher)).await;
+    let mut live_rx = state.live.subscribe();
+    let client = raw_test_client();
+
+    let terminal_hdr_1 = reqwest::header::HeaderValue::from_bytes("◐ WSL2 Deploy Task".as_bytes())
+        .expect("utf-8 header bytes");
+    let terminal_hdr_2 = reqwest::header::HeaderValue::from_bytes("◑ WSL2 Deploy Task".as_bytes())
+        .expect("utf-8 header bytes");
+
+    let resp1 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("X-Firefly-Terminal", terminal_hdr_1)
+        .header("x-firefly-terminal", "duplicate-value-must-also-strip")
+        .body(r#"{"stream":false}"#)
+        .send()
+        .await
+        .expect("first terminal-attributed request");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1: Value = resp1.json().await.expect("first response json");
+    assert_eq!(body1, json!({ "ok": true }));
+
+    let resp2 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("X-Firefly-Terminal", terminal_hdr_2)
+        .body(r#"{"stream":false}"#)
+        .send()
+        .await
+        .expect("second terminal-attributed request");
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: Value = resp2.json().await.expect("second response json");
+    assert_eq!(body2, json!({ "ok": true }));
+
+    // Upstream mock must never receive x-firefly-terminal in any casing.
+    let captured = seen_headers.lock().await;
+    assert_eq!(captured.len(), 2);
+    for hdr_names in captured.iter() {
+        assert!(
+            !hdr_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(TERMINAL_HEADER_NAME)),
+            "upstream must not receive {TERMINAL_HEADER_NAME}: {hdr_names:?}"
+        );
+    }
+    drop(captured);
+
+    // Verify live broadcast updates attached client source and preserved task_started_at across both requests.
+    let mut attached_task_starts: HashMap<String, String> = HashMap::new();
+    while let Ok(ev) = live_rx.try_recv() {
+        if let LiveEvent::Updated { request } = ev
+            && request.terminal_key.as_deref() == Some("header:WSL2 Deploy Task")
+        {
+            assert_eq!(request.client_title.as_deref(), Some("WSL2 Deploy Task"));
+            assert!(request.client_title_is_explicit);
+            assert_eq!(request.client_app.as_deref(), Some("Custom Header"));
+            if let Some(task_started_at) = request.task_started_at {
+                attached_task_starts.insert(request.request_id, task_started_at);
+            }
+        }
+    }
+    assert_eq!(
+        attached_task_starts.len(),
+        2,
+        "expected both requests to emit live terminal attribution updates"
+    );
+    let unique_starts: std::collections::HashSet<&String> = attached_task_starts.values().collect();
+    assert_eq!(
+        unique_starts.len(),
+        1,
+        "consecutive requests from the same terminal header must share task_started_at: {attached_task_starts:?}"
+    );
+
+    // Verify SQLite persistence and replay_payload_json stripping.
+    let logs = state
+        .db
+        .query_logs(&LogQueryFilter {
+            site_id: Some("term-site".into()),
+            ..Default::default()
+        })
+        .expect("query terminal logs");
+    assert_eq!(logs.len(), 2);
+    for row in &logs {
+        assert_eq!(row.terminal_key.as_deref(), Some("header:WSL2 Deploy Task"));
+        assert_eq!(row.client_title.as_deref(), Some("WSL2 Deploy Task"));
+        assert!(row.client_title_is_explicit);
+        assert_eq!(row.client_app.as_deref(), Some("Custom Header"));
+        assert_eq!(row.client_cwd, None);
+        assert_eq!(row.client_pid, None);
+
+        let replay_raw = row
+            .replay_payload_json
+            .as_deref()
+            .expect("replay_payload_json present");
+        assert!(
+            !replay_raw.to_ascii_lowercase().contains(TERMINAL_HEADER_NAME),
+            "replay_payload_json must not contain {TERMINAL_HEADER_NAME}: {replay_raw}"
+        );
+    }
+}
+
 

@@ -38,6 +38,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::VERSION;
+use crate::client_source::{HeaderOnlyClientSourceResolver, SystemClientSourceResolver};
 use crate::config::{AppConfig, AuthMode, ConfigStore, RuntimeInfo, SiteConfig, SitePluginBinding};
 use crate::db::{DailyStats, Database, LogQueryFilter};
 use crate::hooks::{
@@ -2332,6 +2333,8 @@ async fn execute_test_pipeline(
         db: state.db.clone(),
         live: state.live.clone(),
         dispatcher: recorder.clone(),
+        proxy_local_addr: None,
+        client_resolver: Arc::new(HeaderOnlyClientSourceResolver),
     };
 
     let uri_str = match &query {
@@ -2596,6 +2599,8 @@ pub async fn start_servers(
         db: db.clone(),
         live: live.clone(),
         dispatcher: dispatcher.clone(),
+        proxy_local_addr: Some(proxy_addr),
+        client_resolver: Arc::new(SystemClientSourceResolver::new()),
     };
     let control_state = ControlState {
         config_store,

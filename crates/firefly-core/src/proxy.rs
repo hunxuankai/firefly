@@ -6,6 +6,7 @@
 //! plugin hook orchestration, and sanitized SQLite trace persistence.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
@@ -15,7 +16,7 @@ use anyhow::{Context, Result};
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -30,6 +31,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::client_source::{ClientSource, ClientSourceResolver, TERMINAL_HEADER_NAME};
 use crate::config::{AppConfig, AuthMode, SiteConfig};
 use crate::db::{
     AttemptLogRow, Database, PluginExecutionRow, RequestLogRow, now_utc_timestamp,
@@ -46,6 +48,7 @@ use crate::protocol::{
     resolve_route,
 };
 use crate::sse::{SseFrame, SseFrameParser};
+use crate::terminal_tasks::{DEFAULT_IDLE_GAP_MS, cursor_from_recent_logs};
 
 /// Maximum bytes buffered in the pre-output SSE probe window before committing to the client.
 const SSE_PROBE_LIMIT: usize = 64 * 1024;
@@ -59,6 +62,8 @@ const SSE_CHANNEL_CAPACITY: usize = 64;
 const MAX_PLUGIN_EXEC_ROWS_PER_REQUEST: usize = 200;
 /// Maximum number of attempt log rows retained per request (preserving first + most recent).
 const MAX_ATTEMPT_LOGS_PER_REQUEST: usize = 100;
+/// Maximum time spent resolving local client/terminal attribution before falling back to none.
+const CLIENT_SOURCE_RESOLVE_TIMEOUT: Duration = Duration::from_millis(150);
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -251,6 +256,8 @@ pub struct ProxyState {
     pub db: Database,
     pub live: LiveStateManager,
     pub dispatcher: Arc<dyn PluginDispatcher>,
+    pub proxy_local_addr: Option<SocketAddr>,
+    pub client_resolver: Arc<dyn ClientSourceResolver>,
 }
 
 /// Builds the Axum proxy router handling all HTTP methods and paths.
@@ -396,13 +403,50 @@ async fn collect_or_stream_request_body(
 // Top-Level Proxy Handler
 // ============================================================================
 
+async fn resolve_client_source_bounded(
+    resolver: Arc<dyn ClientSourceResolver>,
+    peer_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
+    explicit_header: Option<String>,
+) -> Option<ClientSource> {
+    if explicit_header.is_none() && peer_addr.is_none_or(|p| !p.ip().is_loopback()) {
+        return None;
+    }
+
+    let task = tokio::task::spawn_blocking(move || {
+        resolver.resolve(peer_addr, local_addr, explicit_header.as_deref())
+    });
+
+    match tokio::time::timeout(CLIENT_SOURCE_RESOLVE_TIMEOUT, task).await {
+        Ok(Ok(source)) => source,
+        Ok(Err(join_err)) => {
+            tracing::debug!(error = %join_err, "client source resolution task failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(
+                timeout_ms = CLIENT_SOURCE_RESOLVE_TIMEOUT.as_millis() as u64,
+                "client source resolution timed out"
+            );
+            None
+        }
+    }
+}
+
 async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> Response {
     let started_at = now_utc_timestamp();
     let started_instant = Instant::now();
+    let peer_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
     let (parts, body) = req.into_parts();
     let method = parts.method;
     let uri: Uri = parts.uri;
-    let incoming_headers = parts.headers;
+    let mut incoming_headers = parts.headers;
+    let explicit_terminal_header = incoming_headers
+        .remove(TERMINAL_HEADER_NAME)
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok().map(str::to_string));
     let initial_query = uri.query().map(str::to_string);
 
     // Step A: Route & site resolution.
@@ -491,6 +535,47 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
     // If the client disconnects before response headers arrive, this guard cancels the coordinator.
     let mut pre_header_cancel_guard = CancelOnDropGuard::new(cancel.clone());
 
+    let client_source = resolve_client_source_bounded(
+        state.client_resolver.clone(),
+        peer_addr,
+        state.proxy_local_addr,
+        explicit_terminal_header,
+    )
+    .await;
+
+    if let Some(ref source) = client_source {
+        let seeded_cursor = if !state.live.has_task_cursor(&source.terminal_key) {
+            let db = state.db.clone();
+            let key = source.terminal_key.clone();
+            match tokio::task::spawn_blocking(move || db.query_recent_logs_for_terminal(&key, 10))
+                .await
+            {
+                Ok(Ok(rows)) => cursor_from_recent_logs(&rows, DEFAULT_IDLE_GAP_MS),
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        terminal_key = %source.terminal_key,
+                        error = %err,
+                        "failed to seed terminal task cursor from recent logs"
+                    );
+                    None
+                }
+                Err(join_err) => {
+                    tracing::debug!(
+                        terminal_key = %source.terminal_key,
+                        error = %join_err,
+                        "terminal task cursor seeding task failed"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        state
+            .live
+            .attach_client_source(&request_id, source, seeded_cursor);
+    }
+
     let (response_tx, response_rx) = oneshot::channel::<Response>();
 
     let job = ProxyJob {
@@ -504,6 +589,7 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
         upstream_path,
         query: initial_query,
         incoming_headers,
+        client_source,
         body_source,
         req_body_len,
         body_is_compressed,
@@ -548,6 +634,7 @@ struct ProxyJob {
     upstream_path: String,
     query: Option<String>,
     incoming_headers: HeaderMap,
+    client_source: Option<ClientSource>,
     body_source: RequestBodySource,
     req_body_len: usize,
     body_is_compressed: bool,
@@ -3977,12 +4064,15 @@ async fn finalize_and_persist(
         error_type: meta.error_type,
         diagnostics_json,
         replay_payload_json,
-        terminal_key: None,
-        client_title: None,
-        client_title_is_explicit: false,
-        client_app: None,
-        client_cwd: None,
-        client_pid: None,
+        terminal_key: job.client_source.as_ref().map(|s| s.terminal_key.clone()),
+        client_title: job.client_source.as_ref().map(|s| s.client_title.clone()),
+        client_title_is_explicit: job
+            .client_source
+            .as_ref()
+            .is_some_and(|s| s.client_title_is_explicit),
+        client_app: job.client_source.as_ref().and_then(|s| s.client_app.clone()),
+        client_cwd: job.client_source.as_ref().and_then(|s| s.client_cwd.clone()),
+        client_pid: job.client_source.as_ref().and_then(|s| s.client_pid),
     };
 
     let db = job.state.db.clone();

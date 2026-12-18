@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use bytes::Bytes;
+use firefly_core::client_source::HeaderOnlyClientSourceResolver;
 use firefly_core::config::{AppConfig, AuthMode, SiteConfig, SitePluginBinding};
 use firefly_core::db::Database;
 use firefly_core::hooks::{
@@ -683,6 +684,8 @@ async fn storage_kv_protocols_helper_and_e2e_proxy_short_circuit_sse() {
         db: db.clone(),
         live,
         dispatcher: Arc::new(manager.clone()),
+        proxy_local_addr: None,
+        client_resolver: Arc::new(HeaderOnlyClientSourceResolver),
     };
     let app = proxy_router(proxy_state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

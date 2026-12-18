@@ -9,6 +9,7 @@ use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use firefly_core::client_source::HeaderOnlyClientSourceResolver;
 use firefly_core::config::{AppConfig, AuthMode, SiteConfig, SitePluginBinding};
 use firefly_core::db::{Database, LogQueryFilter};
 use firefly_core::live::LiveStateManager;
@@ -124,6 +125,8 @@ async fn start_proxy_with_pool_size(
         db: db.clone(),
         live,
         dispatcher: Arc::new(manager.clone()),
+        proxy_local_addr: None,
+        client_resolver: Arc::new(HeaderOnlyClientSourceResolver),
     };
     let proxy_base_url = spawn_axum(proxy_router(proxy_state)).await;
 

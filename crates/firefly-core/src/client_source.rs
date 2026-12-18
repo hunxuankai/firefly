@@ -24,6 +24,8 @@ const MAX_TITLE_CHARS: usize = 120;
 
 const SOCKET_PID_CACHE_TTL: Duration = Duration::from_secs(30);
 const SOCKET_PID_CACHE_CAP: usize = 256;
+const PID_META_CACHE_TTL: Duration = Duration::from_secs(30);
+const PID_META_CACHE_CAP: usize = 256;
 const MAX_ANCESTRY_DEPTH: usize = 8;
 
 /// Resolved client/terminal attribution for a proxied request.
@@ -48,6 +50,10 @@ pub struct ClientSource {
 pub trait ClientSourceResolver: Send + Sync {
     /// Resolves attribution from the loopback socket pair and optional explicit header value.
     /// Implementations must be fast, bounded, and never panic; return `None` when unknown.
+    ///
+    /// Note: OS-backed implementations (such as [`SystemClientSourceResolver`]) perform
+    /// synchronous OS/IPC lookups, so callers in async contexts should invoke this inside
+    /// `tokio::task::spawn_blocking`.
     fn resolve(
         &self,
         peer_addr: Option<SocketAddr>,
@@ -353,7 +359,9 @@ pub fn select_display_title(
 /// worker loop (no Tokio, no Tauri, no console attached) and returns `true` so the caller
 /// exits immediately. Otherwise returns `false`.
 pub fn maybe_run_console_title_worker() -> bool {
-    if !std::env::args_os().any(|a| a == CONSOLE_TITLE_WORKER_ARG) {
+    let mut args = std::env::args_os();
+    args.next();
+    if !matches!((args.next(), args.next()), (Some(a), None) if a == CONSOLE_TITLE_WORKER_ARG) {
         return false;
     }
     #[cfg(windows)]
@@ -369,10 +377,23 @@ struct CachedPidEntry {
     cached_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct CachedPidMeta {
+    start_time: u64,
+    process_name: Option<String>,
+    host_app: Option<String>,
+    cwd: Option<String>,
+    /// Ancestry PIDs from depth 0 upwards, excluding `WindowsTerminal.exe` for window-title lookup.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    chain_pids: Vec<u32>,
+    cached_at: Instant,
+}
+
 /// Production local client-source resolver using OS TCP tables, local process ancestry,
 /// and (on Windows) an isolated detached worker for per-tab ConPTY console titles.
 pub struct SystemClientSourceResolver {
     socket_cache: Mutex<HashMap<(SocketAddr, SocketAddr), CachedPidEntry>>,
+    pid_meta_cache: Mutex<HashMap<u32, CachedPidMeta>>,
     #[cfg(windows)]
     title_worker: win32::WindowsConsoleTitleClient,
 }
@@ -387,6 +408,7 @@ impl SystemClientSourceResolver {
     pub fn new() -> Self {
         Self {
             socket_cache: Mutex::new(HashMap::new()),
+            pid_meta_cache: Mutex::new(HashMap::new()),
             #[cfg(windows)]
             title_worker: win32::WindowsConsoleTitleClient::new(),
         }
@@ -432,49 +454,44 @@ impl SystemClientSourceResolver {
         Some(pid)
     }
 
-    fn resolve_pid_metadata(&self, pid: u32) -> ClientSource {
-        let mut sys = System::new();
-        let mut chain_pids: Vec<u32> = Vec::with_capacity(MAX_ANCESTRY_DEPTH);
-        let mut current = Some(Pid::from_u32(pid));
-        let mut process_name: Option<String> = None;
-        let mut start_time: u64 = 0;
-        let mut cwd: Option<String> = None;
-        let mut host_app: Option<String> = None;
-
-        for depth in 0..MAX_ANCESTRY_DEPTH {
-            let Some(cur_pid) = current else {
-                break;
-            };
-            let refresh = if depth == 0 {
-                ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always)
-            } else {
-                ProcessRefreshKind::nothing()
-            };
-            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[cur_pid]), false, refresh);
-            let Some(proc_info) = sys.process(cur_pid) else {
-                break;
-            };
-
-            let name_str = proc_info.name().to_string_lossy().to_string();
-            chain_pids.push(cur_pid.as_u32());
-
-            if depth == 0 {
-                process_name = Some(name_str.clone());
-                start_time = proc_info.start_time();
-                cwd = proc_info.cwd().map(|p| p.to_string_lossy().to_string());
+    fn lookup_pid_meta(&self, pid: u32) -> CachedPidMeta {
+        {
+            let mut guard = self
+                .pid_meta_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(entry) = guard.get(&pid) {
+                if entry.cached_at.elapsed() <= PID_META_CACHE_TTL {
+                    return entry.clone();
+                }
+                guard.remove(&pid);
             }
-
-            if host_app.is_none()
-                && let Some(canonical) = canonical_host_app_name(&name_str)
-            {
-                host_app = Some(canonical.to_string());
-            }
-
-            current = proc_info.parent().filter(|p| *p != cur_pid);
         }
 
-        let effective_app = host_app.clone().or_else(|| {
-            process_name
+        let (meta, found) = fetch_pid_metadata(pid);
+
+        if found {
+            let mut guard = self
+                .pid_meta_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if guard.len() >= PID_META_CACHE_CAP {
+                guard.retain(|_, v| v.cached_at.elapsed() <= PID_META_CACHE_TTL);
+                if guard.len() >= PID_META_CACHE_CAP {
+                    guard.clear();
+                }
+            }
+            guard.insert(pid, meta.clone());
+        }
+
+        meta
+    }
+
+    fn resolve_pid_metadata(&self, pid: u32) -> ClientSource {
+        let meta = self.lookup_pid_meta(pid);
+
+        let effective_app = meta.host_app.clone().or_else(|| {
+            meta.process_name
                 .as_deref()
                 .map(clean_process_name)
                 .filter(|s| !s.is_empty())
@@ -490,7 +507,7 @@ impl SystemClientSourceResolver {
             {
                 None
             } else {
-                win32::lookup_ancestor_window_title(&chain_pids, &sys)
+                win32::lookup_ancestor_window_title(&meta.chain_pids)
             };
             (ct, wt)
         };
@@ -502,21 +519,91 @@ impl SystemClientSourceResolver {
             console_title.as_deref(),
             window_title.as_deref(),
             effective_app.as_deref(),
-            cwd.as_deref(),
-            process_name.as_deref(),
+            meta.cwd.as_deref(),
+            meta.process_name.as_deref(),
         );
 
-        let terminal_key = format!("pid:{pid}:{start_time}");
+        let terminal_key = format!("pid:{pid}:{}", meta.start_time);
 
         ClientSource {
             terminal_key,
             client_title,
             client_title_is_explicit,
             client_app: effective_app,
-            client_cwd: cwd,
+            client_cwd: meta.cwd,
             client_pid: Some(pid),
         }
     }
+}
+
+fn fetch_pid_metadata(pid: u32) -> (CachedPidMeta, bool) {
+    let mut sys = System::new();
+    // Single snapshot of all processes for in-memory parent walking without opening every PEB/cwd.
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, false, ProcessRefreshKind::nothing());
+
+    let mut chain_pids: Vec<u32> = Vec::with_capacity(MAX_ANCESTRY_DEPTH);
+    let mut current = Some(Pid::from_u32(pid));
+    let mut process_name: Option<String> = None;
+    let mut start_time: u64 = 0;
+    let mut host_app: Option<String> = None;
+
+    for depth in 0..MAX_ANCESTRY_DEPTH {
+        let Some(cur_pid) = current else {
+            break;
+        };
+        let Some(proc_info) = sys.process(cur_pid) else {
+            break;
+        };
+
+        let name_str = proc_info.name().to_string_lossy().to_string();
+
+        if depth == 0 {
+            process_name = Some(name_str.clone());
+            start_time = proc_info.start_time();
+        }
+
+        if host_app.is_none()
+            && let Some(canonical) = canonical_host_app_name(&name_str)
+        {
+            host_app = Some(canonical.to_string());
+        }
+
+        // Exclude WindowsTerminal.exe from window-title lookup candidates so background tabs
+        // are never mislabeled with the active tab title.
+        if !name_str.eq_ignore_ascii_case("windowsterminal.exe") {
+            chain_pids.push(cur_pid.as_u32());
+        }
+
+        current = proc_info.parent().filter(|p| *p != cur_pid);
+    }
+
+    let found = process_name.is_some();
+    let mut cwd: Option<String> = None;
+    if found {
+        let target_pid = Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target_pid]),
+            false,
+            ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
+        );
+        if let Some(proc_info) = sys.process(target_pid)
+            && proc_info.start_time() == start_time
+        {
+            cwd = proc_info.cwd().map(|p| p.to_string_lossy().to_string());
+        }
+    }
+
+    (
+        CachedPidMeta {
+            start_time,
+            process_name,
+            host_app,
+            cwd,
+            chain_pids,
+            cached_at: Instant::now(),
+        },
+        found,
+    )
 }
 
 impl ClientSourceResolver for SystemClientSourceResolver {
@@ -574,7 +661,6 @@ mod win32 {
     use std::time::{Duration, Instant};
 
     use serde::{Deserialize, Serialize};
-    use sysinfo::{Pid, System};
 
     use super::CONSOLE_TITLE_WORKER_ARG;
 
@@ -582,8 +668,9 @@ mod win32 {
     const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const WORKER_READY_LINE: &str = r#"{"ready":true}"#;
+    const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_millis(800);
     const WORKER_QUERY_TIMEOUT: Duration = Duration::from_millis(100);
     const WORKER_RESPAWN_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -723,7 +810,7 @@ mod win32 {
 
         for i in 0..count {
             let offset = header_size.checked_add(i.checked_mul(row_size)?)?;
-            if offset + row_size > buf.len() {
+            if offset.checked_add(row_size).is_none_or(|end| end > buf.len()) {
                 break;
             }
             let row = unsafe {
@@ -763,7 +850,7 @@ mod win32 {
 
         for i in 0..count {
             let offset = header_size.checked_add(i.checked_mul(row_size)?)?;
-            if offset + row_size > buf.len() {
+            if offset.checked_add(row_size).is_none_or(|end| end > buf.len()) {
                 break;
             }
             let row = unsafe {
@@ -790,6 +877,9 @@ mod win32 {
         }
         let stdin = std::io::stdin();
         let mut stdout = std::io::stdout();
+        if writeln!(stdout, "{WORKER_READY_LINE}").is_err() || stdout.flush().is_err() {
+            return;
+        }
         let mut line = String::new();
         let mut reader = BufReader::new(stdin.lock());
 
@@ -825,6 +915,9 @@ mod win32 {
     }
 
     fn read_console_title_for_pid(pid: u32) -> Option<String> {
+        if pid == 0 || pid == u32::MAX {
+            return None;
+        }
         unsafe {
             let _ = FreeConsole();
             if AttachConsole(pid) == 0 {
@@ -845,10 +938,22 @@ mod win32 {
         }
     }
 
+    enum WorkerEvent {
+        Ready,
+        Response(Option<String>),
+        InvalidStartup,
+    }
+
+    enum SpawnOutcome {
+        Ready(ActiveWorker),
+        TemporaryFailure,
+        PermanentDisable,
+    }
+
     struct ActiveWorker {
         child: Child,
         stdin: ChildStdin,
-        resp_rx: mpsc::Receiver<Option<String>>,
+        resp_rx: mpsc::Receiver<WorkerEvent>,
     }
 
     impl Drop for ActiveWorker {
@@ -861,6 +966,7 @@ mod win32 {
     struct WorkerSlot {
         worker: Option<ActiveWorker>,
         last_spawn_failure: Option<Instant>,
+        permanently_disabled: bool,
     }
 
     pub struct WindowsConsoleTitleClient {
@@ -873,6 +979,7 @@ mod win32 {
                 slot: Mutex::new(WorkerSlot {
                     worker: None,
                     last_spawn_failure: None,
+                    permanently_disabled: false,
                 }),
             }
         }
@@ -883,6 +990,10 @@ mod win32 {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
 
+            if guard.permanently_disabled {
+                return None;
+            }
+
             if guard.worker.is_none() {
                 if let Some(last_fail) = guard.last_spawn_failure
                     && last_fail.elapsed() < WORKER_RESPAWN_COOLDOWN
@@ -890,12 +1001,16 @@ mod win32 {
                     return None;
                 }
                 match spawn_worker() {
-                    Some(w) => {
+                    SpawnOutcome::Ready(w) => {
                         guard.worker = Some(w);
                         guard.last_spawn_failure = None;
                     }
-                    None => {
+                    SpawnOutcome::TemporaryFailure => {
                         guard.last_spawn_failure = Some(Instant::now());
+                        return None;
+                    }
+                    SpawnOutcome::PermanentDisable => {
+                        guard.permanently_disabled = true;
                         return None;
                     }
                 }
@@ -909,8 +1024,8 @@ mod win32 {
             }
 
             match worker.resp_rx.recv_timeout(WORKER_QUERY_TIMEOUT) {
-                Ok(title) => title,
-                Err(_) => {
+                Ok(WorkerEvent::Response(title)) => title,
+                _ => {
                     guard.worker = None;
                     guard.last_spawn_failure = Some(Instant::now());
                     None
@@ -919,34 +1034,53 @@ mod win32 {
         }
     }
 
-    fn spawn_worker() -> Option<ActiveWorker> {
-        let exe = std::env::current_exe().ok()?;
-        let mut child = Command::new(exe)
+    fn spawn_worker() -> SpawnOutcome {
+        let Ok(exe) = std::env::current_exe() else {
+            return SpawnOutcome::TemporaryFailure;
+        };
+        let Ok(mut child) = Command::new(exe)
             .arg(CONSOLE_TITLE_WORKER_ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .creation_flags(DETACHED_PROCESS)
             .spawn()
-            .ok()?;
+        else {
+            return SpawnOutcome::TemporaryFailure;
+        };
 
         let Some(stdin) = child.stdin.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return SpawnOutcome::TemporaryFailure;
         };
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return SpawnOutcome::TemporaryFailure;
         };
-        let (tx, rx) = mpsc::channel::<Option<String>>();
+        let (tx, rx) = mpsc::channel::<WorkerEvent>();
 
         let spawned = std::thread::Builder::new()
             .name("firefly-console-title-reader".to_string())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
+
+                // First line must be the explicit readiness marker.
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        if line.trim() != WORKER_READY_LINE {
+                            let _ = tx.send(WorkerEvent::InvalidStartup);
+                            return;
+                        }
+                        if tx.send(WorkerEvent::Ready).is_err() {
+                            return;
+                        }
+                    }
+                }
+
                 loop {
                     line.clear();
                     match reader.read_line(&mut line) {
@@ -954,7 +1088,7 @@ mod win32 {
                         Ok(_) => {
                             let parsed = serde_json::from_str::<WorkerResponse>(line.trim()).ok();
                             let title = parsed.and_then(|r| if r.ok { r.title } else { None });
-                            if tx.send(title).is_err() {
+                            if tx.send(WorkerEvent::Response(title)).is_err() {
                                 break;
                             }
                         }
@@ -965,14 +1099,21 @@ mod win32 {
         if spawned.is_err() {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return SpawnOutcome::TemporaryFailure;
         }
 
-        Some(ActiveWorker {
+        let worker = ActiveWorker {
             child,
             stdin,
             resp_rx: rx,
-        })
+        };
+
+        match worker.resp_rx.recv_timeout(WORKER_STARTUP_TIMEOUT) {
+            Ok(WorkerEvent::Ready) => SpawnOutcome::Ready(worker),
+            Ok(WorkerEvent::InvalidStartup | WorkerEvent::Response(_))
+            | Err(mpsc::RecvTimeoutError::Disconnected) => SpawnOutcome::PermanentDisable,
+            Err(mpsc::RecvTimeoutError::Timeout) => SpawnOutcome::TemporaryFailure,
+        }
     }
 
     struct EnumWindowSearch {
@@ -1008,27 +1149,14 @@ mod win32 {
         }
     }
 
-    /// Queries visible top-level window titles along `chain_pids`, explicitly skipping
-    /// `WindowsTerminal.exe` so background tabs are never mislabeled with the active tab title.
-    pub fn lookup_ancestor_window_title(chain_pids: &[u32], sys: &System) -> Option<String> {
-        let filtered: Vec<u32> = chain_pids
-            .iter()
-            .copied()
-            .filter(|pid| {
-                sys.process(Pid::from_u32(*pid))
-                    .map(|p| {
-                        !p.name()
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case("windowsterminal.exe")
-                    })
-                    .unwrap_or(true)
-            })
-            .collect();
-        if filtered.is_empty() {
+    /// Queries visible top-level window titles along `chain_pids` (which already excludes
+    /// `WindowsTerminal.exe` so background tabs are never mislabeled with the active tab title).
+    pub fn lookup_ancestor_window_title(chain_pids: &[u32]) -> Option<String> {
+        if chain_pids.is_empty() {
             return None;
         }
         let mut search = EnumWindowSearch {
-            target_pids: filtered,
+            target_pids: chain_pids.to_vec(),
             best_depth: usize::MAX,
             best_title: None,
         };
@@ -1067,24 +1195,23 @@ mod linux {
         local_port: u16,
     ) -> Option<u64> {
         let content = fs::read_to_string("/proc/net/tcp").ok()?;
-        let peer_hex = format!("{:08X}:{:04X}", u32::from_le_bytes(peer_ip.octets()), peer_port);
+        let peer_hex = format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(peer_ip.octets()),
+            peer_port
+        );
         let local_hex = format!(
             "{:08X}:{:04X}",
-            u32::from_le_bytes(local_ip.octets()),
+            u32::from_ne_bytes(local_ip.octets()),
             local_port
         );
-        for line in content.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 10 {
-                continue;
-            }
-            if cols[1].eq_ignore_ascii_case(&peer_hex)
-                && (local_ip.is_unspecified() || cols[2].eq_ignore_ascii_case(&local_hex))
-            {
-                return cols[9].parse::<u64>().ok();
-            }
-        }
-        None
+        match_proc_net_table(
+            &content,
+            &peer_hex,
+            &local_hex,
+            local_ip.is_unspecified(),
+            local_port,
+        )
     }
 
     fn find_v6_inode(
@@ -1096,15 +1223,43 @@ mod linux {
         let content = fs::read_to_string("/proc/net/tcp6").ok()?;
         let peer_hex = format!("{}:{:04X}", encode_proc_ipv6(peer_ip), peer_port);
         let local_hex = format!("{}:{:04X}", encode_proc_ipv6(local_ip), local_port);
+        match_proc_net_table(
+            &content,
+            &peer_hex,
+            &local_hex,
+            local_ip.is_unspecified(),
+            local_port,
+        )
+    }
+
+    fn match_proc_net_table(
+        content: &str,
+        peer_hex: &str,
+        local_hex: &str,
+        local_is_unspecified: bool,
+        local_port: u16,
+    ) -> Option<u64> {
+        let local_port_suffix = format!(":{local_port:04X}");
         for line in content.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() < 10 {
                 continue;
             }
-            if cols[1].eq_ignore_ascii_case(&peer_hex)
-                && (local_ip.is_unspecified() || cols[2].eq_ignore_ascii_case(&local_hex))
+            let remote_matches = if local_is_unspecified {
+                let remote_bytes = cols[2].as_bytes();
+                let suffix_bytes = local_port_suffix.as_bytes();
+                remote_bytes.len() >= suffix_bytes.len()
+                    && remote_bytes[remote_bytes.len() - suffix_bytes.len()..]
+                        .eq_ignore_ascii_case(suffix_bytes)
+            } else {
+                cols[2].eq_ignore_ascii_case(local_hex)
+            };
+            if cols[1].eq_ignore_ascii_case(peer_hex)
+                && remote_matches
+                && let Ok(inode) = cols[9].parse::<u64>()
+                && inode != 0
             {
-                return cols[9].parse::<u64>().ok();
+                return Some(inode);
             }
         }
         None
@@ -1114,7 +1269,7 @@ mod linux {
         let b = ip.octets();
         let mut out = String::with_capacity(32);
         for chunk in b.chunks_exact(4) {
-            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             out.push_str(&format!("{word:08X}"));
         }
         out
@@ -1143,27 +1298,61 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod macos {
-    use std::net::SocketAddr;
-    use std::process::Command;
+    use std::net::{IpAddr, SocketAddr};
 
     /// Lightweight fallback on macOS using built-in `lsof` scoped to the exact TCP loopback port.
-    pub fn lookup_tcp_pid(peer_addr: SocketAddr, _local_addr: SocketAddr) -> Option<u32> {
-        let output = Command::new("lsof")
-            .args(["-nP", "-F", "p", "-iTCP", &format!(":{}", peer_addr.port())])
+    #[cfg(target_os = "macos")]
+    pub fn lookup_tcp_pid(peer_addr: SocketAddr, local_addr: SocketAddr) -> Option<u32> {
+        let output = std::process::Command::new("lsof")
+            .args(["-nP", "-F", "pn", &format!("-iTCP:{}", peer_addr.port())])
             .output()
             .ok()?;
         if !output.status.success() {
             return None;
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            if let Some(pid_str) = line.strip_prefix('p')
-                && let Ok(pid) = pid_str.trim().parse::<u32>()
-                && pid != std::process::id()
+        parse_lsof_tcp_pid(&text, peer_addr, local_addr)
+    }
+
+    fn format_lsof_endpoint(addr: SocketAddr) -> String {
+        match addr.ip() {
+            IpAddr::V4(ip) => format!("{ip}:{}", addr.port()),
+            IpAddr::V6(ip) => format!("[{ip}]:{}", addr.port()),
+        }
+    }
+
+    pub(super) fn parse_lsof_tcp_pid(
+        output: &str,
+        peer_addr: SocketAddr,
+        local_addr: SocketAddr,
+    ) -> Option<u32> {
+        let expected_local = format_lsof_endpoint(peer_addr);
+        let expected_remote = format_lsof_endpoint(local_addr);
+        let expected_remote_port = local_addr.port().to_string();
+        let local_unspecified = local_addr.ip().is_unspecified();
+
+        let mut current_pid: Option<u32> = None;
+        for line in output.lines() {
+            if let Some(pid_str) = line.strip_prefix('p') {
+                current_pid = pid_str.trim().parse::<u32>().ok();
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('n')
+                && let Some((sock_local, sock_remote)) = name.trim().split_once("->")
+                && sock_local.eq_ignore_ascii_case(&expected_local)
             {
-                return Some(pid);
+                let remote_matches = if local_unspecified {
+                    sock_remote
+                        .rsplit_once(':')
+                        .is_some_and(|(_, port)| port == expected_remote_port)
+                } else {
+                    sock_remote.eq_ignore_ascii_case(&expected_remote)
+                };
+                if remote_matches && let Some(pid) = current_pid {
+                    return Some(pid);
+                }
             }
         }
         None
@@ -1375,5 +1564,77 @@ mod tests {
         assert_eq!(header_override.client_title, "Custom Task");
         assert!(header_override.client_title_is_explicit);
         assert_eq!(header_override.client_pid, None);
+    }
+
+    #[test]
+    fn system_resolver_resolves_current_process_for_ipv6_loopback_socket() {
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let server_addr = listener.local_addr().expect("local addr");
+        let client_stream = std::net::TcpStream::connect(server_addr).expect("connect ipv6");
+        let (_accepted, peer_addr) = listener.accept().expect("accept ipv6");
+
+        let resolver = SystemClientSourceResolver::new();
+        let source = resolver
+            .resolve(Some(peer_addr), Some(server_addr), None)
+            .expect("should resolve current test process over IPv6 loopback");
+
+        assert_eq!(source.client_pid, Some(std::process::id()));
+        assert!(
+            source
+                .terminal_key
+                .starts_with(&format!("pid:{}:", std::process::id()))
+        );
+        assert!(!source.client_title.is_empty());
+        drop(client_stream);
+    }
+
+    #[test]
+    fn macos_lsof_parser_matches_endpoints_for_v4_v6_and_unspecified_local() {
+        let sample_v4 = "\
+p1000\n\
+f7\n\
+n127.0.0.1:8787->127.0.0.1:54321\n\
+p2000\n\
+f9\n\
+n127.0.0.1:54321->127.0.0.1:8787\n";
+        let peer_v4: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let local_v4: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        let unspec_v4: SocketAddr = "0.0.0.0:8787".parse().unwrap();
+        let wrong_port: SocketAddr = "0.0.0.0:9999".parse().unwrap();
+
+        assert_eq!(
+            macos::parse_lsof_tcp_pid(sample_v4, peer_v4, local_v4),
+            Some(2000)
+        );
+        assert_eq!(
+            macos::parse_lsof_tcp_pid(sample_v4, peer_v4, unspec_v4),
+            Some(2000)
+        );
+        assert_eq!(
+            macos::parse_lsof_tcp_pid(sample_v4, peer_v4, wrong_port),
+            None
+        );
+
+        let sample_v6 = "\
+p3000\n\
+f5\n\
+n[::1]:8787->[::1]:60000\n\
+p3000\n\
+f6\n\
+n[::1]:60000->[::1]:8787\n";
+        let peer_v6: SocketAddr = "[::1]:60000".parse().unwrap();
+        let local_v6: SocketAddr = "[::1]:8787".parse().unwrap();
+        let unspec_v6: SocketAddr = "[::]:8787".parse().unwrap();
+
+        assert_eq!(
+            macos::parse_lsof_tcp_pid(sample_v6, peer_v6, local_v6),
+            Some(3000)
+        );
+        assert_eq!(
+            macos::parse_lsof_tcp_pid(sample_v6, peer_v6, unspec_v6),
+            Some(3000)
+        );
     }
 }

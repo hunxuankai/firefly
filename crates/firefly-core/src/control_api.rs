@@ -1888,6 +1888,7 @@ async fn query_logs(
         until: params.until.filter(|s| !s.trim().is_empty()),
         limit: Some(params.limit.unwrap_or(100).clamp(1, 1000)),
         offset: params.offset,
+        ..Default::default()
     };
 
     let db = state.db.clone();

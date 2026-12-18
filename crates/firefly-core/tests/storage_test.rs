@@ -3,8 +3,8 @@ use firefly_core::config::{
     AppConfig, AuthMode, ConfigStore, RuntimeInfo, SiteConfig, SitePluginBinding,
 };
 use firefly_core::db::{
-    AttemptLogRow, Database, LogQueryFilter, PluginExecutionRow, RequestLogRow, UpdateCacheRow,
-    normalize_utc_timestamp,
+    AttemptLogRow, Database, LogQueryFilter, LogSortOrder, PluginExecutionRow, RequestLogRow,
+    UpdateCacheRow, normalize_utc_timestamp,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -514,4 +514,218 @@ fn prune_logs_handles_extreme_retention_days_and_max_rows() {
     let deleted = db.prune_logs(u32::MAX, usize::MAX).unwrap();
     assert_eq!(deleted, 0);
     assert_eq!(db.query_logs(&LogQueryFilter::default()).unwrap().len(), 2);
+}
+
+#[test]
+fn migrates_legacy_request_logs_table_and_queries_terminal_filters_and_duration_sort() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy.db");
+
+    // 1. Create a legacy `request_logs` table (18 columns) without the 6 terminal attribution columns.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE request_logs (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                status INTEGER,
+                response_status TEXT,
+                duration_ms INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 1,
+                retries INTEGER NOT NULL DEFAULT 0,
+                rate_limit_kind TEXT,
+                session_id TEXT,
+                session_title TEXT,
+                error_code TEXT,
+                error_type TEXT,
+                diagnostics_json TEXT,
+                replay_payload_json TEXT
+            );
+            INSERT INTO request_logs (id, created_at, site_id, protocol, method, path, status, duration_ms)
+            VALUES ('legacy-1', '2026-12-17T01:00:00.000Z', 's1', 'anthropic', 'POST', '/v1/messages', 200, 500);",
+        )
+        .expect("seed legacy schema");
+    }
+
+    // 2. Open with Database::open — should idempotently add new columns/indexes and preserve old rows.
+    let db = Database::open(&db_path).expect("open migrated db");
+    // Re-open once more to confirm migration is idempotent.
+    let db_reopened = Database::open(&db_path).expect("reopen migrated db idempotently");
+    drop(db_reopened);
+
+    let mut r_fast = RequestLogRow::stub("req-fast", "s1", 200);
+    r_fast.created_at = "2026-12-17T02:00:00.000Z".to_string();
+    r_fast.duration_ms = 1_200;
+    r_fast.terminal_key = Some("pid:100:1700000000".to_string());
+    r_fast.client_title = Some("Fix Auth Bug".to_string());
+    r_fast.client_title_is_explicit = true;
+    r_fast.client_app = Some("Windows Terminal".to_string());
+    r_fast.client_cwd = Some(r"D:\work\auth-svc".to_string());
+    r_fast.client_pid = Some(100);
+
+    let mut r_slow = RequestLogRow::stub("req-slow", "s1", 200);
+    r_slow.created_at = "2026-12-17T02:01:00.000Z".to_string();
+    r_slow.duration_ms = 95_000;
+    r_slow.terminal_key = Some("pid:200:1700000001".to_string());
+    r_slow.client_title = Some("Refactor Proxy".to_string());
+    r_slow.client_title_is_explicit = true;
+    r_slow.client_app = Some("VS Code".to_string());
+    r_slow.client_cwd = Some(r"D:\work\firefly".to_string());
+    r_slow.client_pid = Some(200);
+
+    db.insert_request_log(&r_fast).expect("insert fast");
+    db.insert_request_log(&r_slow).expect("insert slow");
+
+    // 3. Sort by duration_desc returns slowest first and preserves all 6 fields.
+    let by_dur = db
+        .query_logs(&LogQueryFilter {
+            sort: LogSortOrder::DurationDesc,
+            ..Default::default()
+        })
+        .expect("query duration desc");
+    let ids: Vec<&str> = by_dur.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["req-slow", "req-fast", "legacy-1"]);
+
+    assert_eq!(
+        by_dur[0].terminal_key.as_deref(),
+        Some("pid:200:1700000001")
+    );
+    assert_eq!(by_dur[0].client_title.as_deref(), Some("Refactor Proxy"));
+    assert!(by_dur[0].client_title_is_explicit);
+    assert_eq!(by_dur[0].client_app.as_deref(), Some("VS Code"));
+    assert_eq!(by_dur[0].client_cwd.as_deref(), Some(r"D:\work\firefly"));
+    assert_eq!(by_dur[0].client_pid, Some(200));
+
+    assert_eq!(
+        by_dur[1].terminal_key.as_deref(),
+        Some("pid:100:1700000000")
+    );
+    assert_eq!(by_dur[1].client_title.as_deref(), Some("Fix Auth Bug"));
+    assert!(by_dur[1].client_title_is_explicit);
+    assert_eq!(by_dur[1].client_app.as_deref(), Some("Windows Terminal"));
+    assert_eq!(by_dur[1].client_cwd.as_deref(), Some(r"D:\work\auth-svc"));
+    assert_eq!(by_dur[1].client_pid, Some(100));
+
+    assert_eq!(by_dur[2].terminal_key, None);
+    assert_eq!(by_dur[2].client_title, None);
+    assert!(!by_dur[2].client_title_is_explicit);
+    assert_eq!(by_dur[2].client_app, None);
+    assert_eq!(by_dur[2].client_cwd, None);
+    assert_eq!(by_dur[2].client_pid, None);
+
+    // 4. Filter by exact terminal_key.
+    let by_key = db
+        .query_logs(&LogQueryFilter {
+            terminal_key: Some("pid:100:1700000000".to_string()),
+            ..Default::default()
+        })
+        .expect("query terminal_key");
+    assert_eq!(by_key.len(), 1);
+    assert_eq!(by_key[0].id, "req-fast");
+
+    // 5. Case-insensitive fuzzy filter across client_title, client_app, client_cwd, with LIKE escaping.
+    let by_client = db
+        .query_logs(&LogQueryFilter {
+            client_query: Some("firefly".to_string()),
+            ..Default::default()
+        })
+        .expect("query client fuzzy");
+    assert_eq!(by_client.len(), 1);
+    assert_eq!(by_client[0].id, "req-slow");
+
+    let by_client_upper = db
+        .query_logs(&LogQueryFilter {
+            client_query: Some("WINDOWS TERMINAL".to_string()),
+            ..Default::default()
+        })
+        .expect("query client fuzzy case-insensitive");
+    assert_eq!(by_client_upper.len(), 1);
+    assert_eq!(by_client_upper[0].id, "req-fast");
+
+    // Backslash and LIKE wildcards (`%`, `_`) must be treated literally.
+    let by_backslash = db
+        .query_logs(&LogQueryFilter {
+            client_query: Some(r"\firefly".to_string()),
+            ..Default::default()
+        })
+        .expect("query client literal backslash");
+    assert_eq!(by_backslash.len(), 1);
+    assert_eq!(by_backslash[0].id, "req-slow");
+
+    let by_wildcard = db
+        .query_logs(&LogQueryFilter {
+            client_query: Some("%".to_string()),
+            ..Default::default()
+        })
+        .expect("query client literal percent");
+    assert!(by_wildcard.is_empty());
+
+    let by_underscore = db
+        .query_logs(&LogQueryFilter {
+            client_query: Some("_".to_string()),
+            ..Default::default()
+        })
+        .expect("query client literal underscore");
+    assert!(by_underscore.is_empty());
+
+    // 6. Query terminal logs within window ignores legacy row without terminal_key, sorted ascending.
+    let term_rows = db
+        .query_terminal_logs_since("2026-12-17T00:00:00.000Z")
+        .expect("query terminal logs");
+    let term_ids: Vec<&str> = term_rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(term_ids, vec!["req-fast", "req-slow"]);
+
+    // 7. Verify get_request_trace returns all 6 new fields on trace.request.
+    let trace = db
+        .get_request_trace("req-slow")
+        .expect("get trace")
+        .expect("trace exists");
+    assert_eq!(
+        trace.request.terminal_key.as_deref(),
+        Some("pid:200:1700000001")
+    );
+    assert_eq!(
+        trace.request.client_title.as_deref(),
+        Some("Refactor Proxy")
+    );
+    assert!(trace.request.client_title_is_explicit);
+    assert_eq!(trace.request.client_app.as_deref(), Some("VS Code"));
+    assert_eq!(
+        trace.request.client_cwd.as_deref(),
+        Some(r"D:\work\firefly")
+    );
+    assert_eq!(trace.request.client_pid, Some(200));
+
+    // 8. Insert another row for pid:100 via insert_request_trace_batch and verify
+    // query_recent_logs_for_terminal returns rows oldest-first.
+    let mut r_fast_2 = RequestLogRow::stub("req-fast-2", "s1", 200);
+    r_fast_2.created_at = "2026-12-17T02:05:00.000Z".to_string();
+    r_fast_2.duration_ms = 800;
+    r_fast_2.terminal_key = Some("pid:100:1700000000".to_string());
+    r_fast_2.client_title = Some("Fix Auth Bug".to_string());
+    r_fast_2.client_title_is_explicit = false;
+    r_fast_2.client_app = Some("Windows Terminal".to_string());
+    r_fast_2.client_cwd = Some(r"D:\work\auth-svc".to_string());
+    r_fast_2.client_pid = Some(100);
+    db.insert_request_trace_batch(&r_fast_2, &[], &[])
+        .expect("insert trace batch");
+
+    let recent_for_100 = db
+        .query_recent_logs_for_terminal("pid:100:1700000000", 10)
+        .expect("query recent logs for terminal");
+    let recent_ids: Vec<&str> = recent_for_100.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(recent_ids, vec!["req-fast", "req-fast-2"]);
+    assert!(recent_for_100[0].client_title_is_explicit);
+    assert!(!recent_for_100[1].client_title_is_explicit);
+
+    // Limit should keep the newest N rows, still returned oldest-first.
+    let recent_limited = db
+        .query_recent_logs_for_terminal("pid:100:1700000000", 1)
+        .expect("query recent logs with limit 1");
+    assert_eq!(recent_limited.len(), 1);
+    assert_eq!(recent_limited[0].id, "req-fast-2");
 }

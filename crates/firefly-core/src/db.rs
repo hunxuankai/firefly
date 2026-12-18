@@ -1,6 +1,7 @@
 //! SQLite WAL persistence layer for request logs, attempt traces, plugin
 //! executions, plugin KV state, and plugin update cache.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,7 +31,13 @@ CREATE TABLE IF NOT EXISTS request_logs (
     error_code TEXT,
     error_type TEXT,
     diagnostics_json TEXT,
-    replay_payload_json TEXT
+    replay_payload_json TEXT,
+    terminal_key TEXT,
+    client_title TEXT,
+    client_title_is_explicit INTEGER NOT NULL DEFAULT 0,
+    client_app TEXT,
+    client_cwd TEXT,
+    client_pid INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS attempt_logs (
@@ -140,6 +147,18 @@ pub struct RequestLogRow {
     pub error_type: Option<String>,
     pub diagnostics_json: Option<String>,
     pub replay_payload_json: Option<String>,
+    #[serde(default)]
+    pub terminal_key: Option<String>,
+    #[serde(default)]
+    pub client_title: Option<String>,
+    #[serde(default)]
+    pub client_title_is_explicit: bool,
+    #[serde(default)]
+    pub client_app: Option<String>,
+    #[serde(default)]
+    pub client_cwd: Option<String>,
+    #[serde(default)]
+    pub client_pid: Option<u32>,
 }
 
 impl RequestLogRow {
@@ -164,6 +183,12 @@ impl RequestLogRow {
             error_type: None,
             diagnostics_json: None,
             replay_payload_json: None,
+            terminal_key: None,
+            client_title: None,
+            client_title_is_explicit: false,
+            client_app: None,
+            client_cwd: None,
+            client_pid: None,
         }
     }
 }
@@ -209,6 +234,15 @@ pub struct RequestTrace {
     pub plugin_executions: Vec<PluginExecutionRow>,
 }
 
+/// Sort ordering for [`Database::query_logs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSortOrder {
+    #[default]
+    CreatedDesc,
+    DurationDesc,
+}
+
 /// Query filter for [`Database::query_logs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogQueryFilter {
@@ -219,8 +253,12 @@ pub struct LogQueryFilter {
     pub retried_only: bool,
     pub plugin_id: Option<String>,
     pub session_id: Option<String>,
+    pub terminal_key: Option<String>,
+    pub client_query: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
+    #[serde(default)]
+    pub sort: LogSortOrder,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -272,6 +310,8 @@ impl Database {
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to run SQLite schema migration")?;
 
+        migrate_request_logs_columns(&conn)?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -301,12 +341,16 @@ impl Database {
                 id, created_at, site_id, protocol, method, path,
                 status, response_status, duration_ms, attempts, retries,
                 rate_limit_kind, session_id, session_title,
-                error_code, error_type, diagnostics_json, replay_payload_json
+                error_code, error_type, diagnostics_json, replay_payload_json,
+                terminal_key, client_title, client_title_is_explicit,
+                client_app, client_cwd, client_pid
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21,
+                ?22, ?23, ?24
             )",
             params![
                 row.id,
@@ -327,6 +371,12 @@ impl Database {
                 row.error_type,
                 row.diagnostics_json,
                 row.replay_payload_json,
+                row.terminal_key,
+                row.client_title,
+                i64::from(row.client_title_is_explicit),
+                row.client_app,
+                row.client_cwd,
+                row.client_pid.map(i64::from),
             ],
         )
         .with_context(|| format!("failed to insert request_log {}", row.id))?;
@@ -421,12 +471,16 @@ impl Database {
                 id, created_at, site_id, protocol, method, path,
                 status, response_status, duration_ms, attempts, retries,
                 rate_limit_kind, session_id, session_title,
-                error_code, error_type, diagnostics_json, replay_payload_json
+                error_code, error_type, diagnostics_json, replay_payload_json,
+                terminal_key, client_title, client_title_is_explicit,
+                client_app, client_cwd, client_pid
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21,
+                ?22, ?23, ?24
             )",
             params![
                 req.id,
@@ -447,6 +501,12 @@ impl Database {
                 req.error_type,
                 req.diagnostics_json,
                 req.replay_payload_json,
+                req.terminal_key,
+                req.client_title,
+                i64::from(req.client_title_is_explicit),
+                req.client_app,
+                req.client_cwd,
+                req.client_pid.map(i64::from),
             ],
         )
         .with_context(|| format!("failed to insert request_log {}", req.id))?;
@@ -529,7 +589,7 @@ impl Database {
         Ok(())
     }
 
-    /// Queries `request_logs` matching `filter`, ordered newest first.
+    /// Queries `request_logs` matching `filter`, ordered according to `filter.sort`.
     pub fn query_logs(&self, filter: &LogQueryFilter) -> Result<Vec<RequestLogRow>> {
         let conn = self.lock_conn()?;
         let mut sql = String::from(
@@ -537,7 +597,9 @@ impl Database {
                 r.id, r.created_at, r.site_id, r.protocol, r.method, r.path,
                 r.status, r.response_status, r.duration_ms, r.attempts, r.retries,
                 r.rate_limit_kind, r.session_id, r.session_title,
-                r.error_code, r.error_type, r.diagnostics_json, r.replay_payload_json
+                r.error_code, r.error_type, r.diagnostics_json, r.replay_payload_json,
+                r.terminal_key, r.client_title, r.client_title_is_explicit,
+                r.client_app, r.client_cwd, r.client_pid
             FROM request_logs r",
         );
 
@@ -569,6 +631,19 @@ impl Database {
             conditions.push("r.session_id = ?");
             bind_values.push(SqlValue::Text(session_id.clone()));
         }
+        if let Some(terminal_key) = &filter.terminal_key {
+            conditions.push("r.terminal_key = ?");
+            bind_values.push(SqlValue::Text(terminal_key.clone()));
+        }
+        if let Some(client_query) = &filter.client_query {
+            let pattern = format!("%{}%", escape_like_pattern(client_query));
+            conditions.push(
+                "(LOWER(COALESCE(r.client_title, '')) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(r.client_app, '')) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(r.client_cwd, '')) LIKE LOWER(?) ESCAPE '\\')",
+            );
+            bind_values.push(SqlValue::Text(pattern.clone()));
+            bind_values.push(SqlValue::Text(pattern.clone()));
+            bind_values.push(SqlValue::Text(pattern));
+        }
         if let Some(since) = &filter.since {
             conditions.push("r.created_at >= ?");
             bind_values.push(SqlValue::Text(normalize_utc_timestamp(since)));
@@ -583,7 +658,14 @@ impl Database {
             sql.push_str(&conditions.join(" AND "));
         }
 
-        sql.push_str(" ORDER BY r.created_at DESC, r.rowid DESC");
+        match filter.sort {
+            LogSortOrder::CreatedDesc => {
+                sql.push_str(" ORDER BY r.created_at DESC, r.rowid DESC");
+            }
+            LogSortOrder::DurationDesc => {
+                sql.push_str(" ORDER BY r.duration_ms DESC, r.created_at DESC, r.rowid DESC");
+            }
+        }
 
         match (filter.limit, filter.offset) {
             (Some(limit), Some(offset)) => {
@@ -614,6 +696,72 @@ impl Database {
         Ok(results)
     }
 
+    /// Loads completed request logs with a non-null `terminal_key` since `since_utc`
+    /// (ordered oldest-first).
+    pub fn query_terminal_logs_since(&self, since_utc: &str) -> Result<Vec<RequestLogRow>> {
+        let conn = self.lock_conn()?;
+        let normalized = normalize_utc_timestamp(since_utc);
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                    id, created_at, site_id, protocol, method, path,
+                    status, response_status, duration_ms, attempts, retries,
+                    rate_limit_kind, session_id, session_title,
+                    error_code, error_type, diagnostics_json, replay_payload_json,
+                    terminal_key, client_title, client_title_is_explicit,
+                    client_app, client_cwd, client_pid
+                FROM request_logs
+                WHERE terminal_key IS NOT NULL AND created_at >= ?1
+                ORDER BY created_at ASC, rowid ASC",
+            )
+            .context("failed to prepare query_terminal_logs_since")?;
+        let rows = stmt
+            .query_map(params![normalized], map_request_log_row)
+            .context("failed to execute query_terminal_logs_since")?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Loads up to `limit` most recent logs for a specific `terminal_key` (returned oldest-first)
+    /// to seed the live task cursor after a daemon restart.
+    pub fn query_recent_logs_for_terminal(
+        &self,
+        terminal_key: &str,
+        limit: usize,
+    ) -> Result<Vec<RequestLogRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                    id, created_at, site_id, protocol, method, path,
+                    status, response_status, duration_ms, attempts, retries,
+                    rate_limit_kind, session_id, session_title,
+                    error_code, error_type, diagnostics_json, replay_payload_json,
+                    terminal_key, client_title, client_title_is_explicit,
+                    client_app, client_cwd, client_pid
+                FROM request_logs
+                WHERE terminal_key = ?1
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?2",
+            )
+            .context("failed to prepare query_recent_logs_for_terminal")?;
+        let rows = stmt
+            .query_map(
+                params![terminal_key, i64::try_from(limit).unwrap_or(i64::MAX)],
+                map_request_log_row,
+            )
+            .context("failed to execute query_recent_logs_for_terminal")?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Loads a full [`RequestTrace`] (request + attempts + plugin executions) by `request_id`.
     pub fn get_request_trace(&self, request_id: &str) -> Result<Option<RequestTrace>> {
         let conn = self.lock_conn()?;
@@ -623,7 +771,9 @@ impl Database {
                     id, created_at, site_id, protocol, method, path,
                     status, response_status, duration_ms, attempts, retries,
                     rate_limit_kind, session_id, session_title,
-                    error_code, error_type, diagnostics_json, replay_payload_json
+                    error_code, error_type, diagnostics_json, replay_payload_json,
+                    terminal_key, client_title, client_title_is_explicit,
+                    client_app, client_cwd, client_pid
                 FROM request_logs
                 WHERE id = ?1",
                 params![request_id],
@@ -865,10 +1015,79 @@ impl Database {
     }
 }
 
+fn migrate_request_logs_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(request_logs);")
+        .context("failed to inspect request_logs columns")?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let additions = [
+        (
+            "terminal_key",
+            "ALTER TABLE request_logs ADD COLUMN terminal_key TEXT;",
+        ),
+        (
+            "client_title",
+            "ALTER TABLE request_logs ADD COLUMN client_title TEXT;",
+        ),
+        (
+            "client_title_is_explicit",
+            "ALTER TABLE request_logs ADD COLUMN client_title_is_explicit INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "client_app",
+            "ALTER TABLE request_logs ADD COLUMN client_app TEXT;",
+        ),
+        (
+            "client_cwd",
+            "ALTER TABLE request_logs ADD COLUMN client_cwd TEXT;",
+        ),
+        (
+            "client_pid",
+            "ALTER TABLE request_logs ADD COLUMN client_pid INTEGER;",
+        ),
+    ];
+
+    for (col, ddl) in additions {
+        if !existing.contains(col) {
+            conn.execute_batch(ddl)
+                .with_context(|| format!("failed to add column {col} to request_logs"))?;
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_request_logs_terminal_created
+            ON request_logs(terminal_key, created_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_request_logs_duration
+            ON request_logs(duration_ms DESC, created_at DESC);",
+    )
+    .context("failed to create terminal/duration indexes on request_logs")?;
+
+    Ok(())
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn map_request_log_row(row: &Row<'_>) -> rusqlite::Result<RequestLogRow> {
     let status: Option<i64> = row.get(6)?;
     let attempts: i64 = row.get(9)?;
     let retries: i64 = row.get(10)?;
+    let client_title_is_explicit: Option<i64> = row.get(20)?;
+    let client_pid: Option<i64> = row.get(23)?;
 
     Ok(RequestLogRow {
         id: row.get(0)?,
@@ -889,6 +1108,12 @@ fn map_request_log_row(row: &Row<'_>) -> rusqlite::Result<RequestLogRow> {
         error_type: row.get(15)?,
         diagnostics_json: row.get(16)?,
         replay_payload_json: row.get(17)?,
+        terminal_key: row.get(18)?,
+        client_title: row.get(19)?,
+        client_title_is_explicit: client_title_is_explicit.unwrap_or(0) != 0,
+        client_app: row.get(21)?,
+        client_cwd: row.get(22)?,
+        client_pid: client_pid.and_then(|v| u32::try_from(v).ok()),
     })
 }
 

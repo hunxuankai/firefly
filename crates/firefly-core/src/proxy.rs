@@ -3977,6 +3977,12 @@ async fn finalize_and_persist(
         error_type: meta.error_type,
         diagnostics_json,
         replay_payload_json,
+        terminal_key: None,
+        client_title: None,
+        client_title_is_explicit: false,
+        client_app: None,
+        client_cwd: None,
+        client_pid: None,
     };
 
     let db = job.state.db.clone();

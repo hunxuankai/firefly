@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// Optional HTTP header allowing non-loopback or containerized clients (e.g. WSL2 / Docker)
@@ -543,6 +544,52 @@ impl SystemClientSourceResolver {
     }
 }
 
+#[cfg(windows)]
+fn fetch_pid_metadata(pid: u32) -> (CachedPidMeta, bool) {
+    let ancestry = win32::snapshot_process_ancestry(pid, MAX_ANCESTRY_DEPTH);
+    let mut chain_pids: Vec<u32> = Vec::with_capacity(ancestry.len());
+    let mut process_name: Option<String> = None;
+    let mut host_app: Option<String> = None;
+
+    for (depth, (cur_pid, name_str)) in ancestry.into_iter().enumerate() {
+        if depth == 0 {
+            process_name = Some(name_str.clone());
+        }
+
+        if host_app.is_none()
+            && let Some(canonical) = canonical_host_app_name(&name_str)
+        {
+            host_app = Some(canonical.to_string());
+        }
+
+        // Exclude WindowsTerminal.exe from window-title lookup candidates so background tabs
+        // are never mislabeled with the active tab title.
+        if !name_str.eq_ignore_ascii_case("windowsterminal.exe") {
+            chain_pids.push(cur_pid);
+        }
+    }
+
+    let found = process_name.is_some();
+    let (start_time, cwd) = if found {
+        win32::query_process_start_time_and_cwd(pid)
+    } else {
+        (0, None)
+    };
+
+    (
+        CachedPidMeta {
+            start_time,
+            process_name,
+            host_app,
+            cwd,
+            chain_pids,
+            cached_at: Instant::now(),
+        },
+        found,
+    )
+}
+
+#[cfg(not(windows))]
 fn fetch_pid_metadata(pid: u32) -> (CachedPidMeta, bool) {
     let mut sys = System::new();
     // Single snapshot of all processes for in-memory parent walking without opening every PEB/cwd.
@@ -659,6 +706,7 @@ fn platform_lookup_tcp_pid(_peer_addr: SocketAddr, _local_addr: SocketAddr) -> O
 
 #[cfg(windows)]
 mod win32 {
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -676,10 +724,115 @@ mod win32 {
     const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_VM_READ: u32 = 0x0010;
+    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
+    const PROCESS_WOW64_INFORMATION_CLASS: u32 = 26;
+    const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
     const WORKER_READY_LINE: &str = r#"{"ready":true}"#;
     const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_millis(800);
     const WORKER_QUERY_TIMEOUT: Duration = Duration::from_millis(100);
     const WORKER_RESPAWN_COOLDOWN: Duration = Duration::from_secs(2);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    #[repr(C)]
+    struct PebHeader {
+        inherited_address_space: u8,
+        read_image_file_exec_options: u8,
+        being_debugged: u8,
+        bit_field: u8,
+        mutant: *mut c_void,
+        image_base_address: *mut c_void,
+        ldr: *mut c_void,
+        process_parameters: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct RtlUserProcessParametersHeader {
+        maximum_length: u32,
+        length: u32,
+        flags: u32,
+        debug_flags: u32,
+        console_handle: *mut c_void,
+        console_flags: u32,
+        standard_input: *mut c_void,
+        standard_output: *mut c_void,
+        standard_error: *mut c_void,
+        current_directory_dos_path: UnicodeString,
+    }
+
+    #[repr(C)]
+    struct Peb32Header {
+        inherited_address_space: u8,
+        read_image_file_exec_options: u8,
+        being_debugged: u8,
+        bit_field: u8,
+        mutant: u32,
+        image_base_address: u32,
+        ldr: u32,
+        process_parameters: u32,
+    }
+
+    #[repr(C)]
+    struct UnicodeString32 {
+        length: u16,
+        maximum_length: u16,
+        buffer: u32,
+    }
+
+    #[repr(C)]
+    struct RtlUserProcessParameters32Header {
+        maximum_length: u32,
+        length: u32,
+        flags: u32,
+        debug_flags: u32,
+        console_handle: u32,
+        console_flags: u32,
+        standard_input: u32,
+        standard_output: u32,
+        standard_error: u32,
+        current_directory_dos_path: UnicodeString32,
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -724,6 +877,265 @@ mod win32 {
         fn FreeConsole() -> i32;
         fn AttachConsole(dw_process_id: u32) -> i32;
         fn GetConsoleTitleW(lp_console_title: *mut u16, n_size: u32) -> u32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn ReadProcessMemory(
+            h_process: *mut c_void,
+            lp_base_address: *const c_void,
+            lp_buffer: *mut c_void,
+            n_size: usize,
+            lp_number_of_bytes_read: *mut usize,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    struct HandleGuard(*mut c_void);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn read_remote_struct<T>(handle: *mut c_void, addr: *const c_void) -> Option<T> {
+        if addr.is_null() {
+            return None;
+        }
+        let mut out = std::mem::MaybeUninit::<T>::uninit();
+        let mut read_bytes: usize = 0;
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                addr,
+                out.as_mut_ptr().cast::<c_void>(),
+                std::mem::size_of::<T>(),
+                &mut read_bytes,
+            )
+        };
+        if ok != 0 && read_bytes == std::mem::size_of::<T>() {
+            Some(unsafe { out.assume_init() })
+        } else {
+            None
+        }
+    }
+
+    unsafe fn read_remote_utf16(
+        handle: *mut c_void,
+        addr: *const c_void,
+        byte_len: u16,
+    ) -> Option<String> {
+        if addr.is_null() || byte_len == 0 || !byte_len.is_multiple_of(2) {
+            return None;
+        }
+        let u16_len = (byte_len as usize) / 2;
+        let mut buf = vec![0u16; u16_len];
+        let mut read_bytes: usize = 0;
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                addr,
+                buf.as_mut_ptr().cast::<c_void>(),
+                byte_len as usize,
+                &mut read_bytes,
+            )
+        };
+        if ok == 0 || read_bytes < 2 {
+            return None;
+        }
+        let valid_u16s = (read_bytes / 2).min(buf.len());
+        let slice = &buf[..valid_u16s];
+        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let decoded = String::from_utf16_lossy(&slice[..nul_pos]);
+        if decoded.is_empty() {
+            None
+        } else {
+            Some(decoded)
+        }
+    }
+
+    unsafe fn read_process_cwd(handle: *mut c_void) -> Option<String> {
+        let mut wow64_peb: *mut c_void = std::ptr::null_mut();
+        let wow_status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_WOW64_INFORMATION_CLASS,
+                (&mut wow64_peb as *mut *mut c_void).cast::<c_void>(),
+                std::mem::size_of::<*mut c_void>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if wow_status >= 0 && !wow64_peb.is_null() {
+            let peb32: Peb32Header = unsafe { read_remote_struct(handle, wow64_peb)? };
+            if peb32.process_parameters == 0 {
+                return None;
+            }
+            let params32: RtlUserProcessParameters32Header = unsafe {
+                read_remote_struct(handle, peb32.process_parameters as usize as *const c_void)?
+            };
+            let dos_path = params32.current_directory_dos_path;
+            return unsafe {
+                read_remote_utf16(
+                    handle,
+                    dos_path.buffer as usize as *const c_void,
+                    dos_path.length,
+                )
+            };
+        }
+
+        let mut pbi = std::mem::MaybeUninit::<ProcessBasicInformation>::zeroed();
+        let pbi_status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_BASIC_INFORMATION_CLASS,
+                pbi.as_mut_ptr().cast::<c_void>(),
+                std::mem::size_of::<ProcessBasicInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if pbi_status < 0 {
+            return None;
+        }
+        let pbi = unsafe { pbi.assume_init() };
+        let peb: PebHeader = unsafe { read_remote_struct(handle, pbi.peb_base_address)? };
+        let params: RtlUserProcessParametersHeader =
+            unsafe { read_remote_struct(handle, peb.process_parameters)? };
+        let dos_path = params.current_directory_dos_path;
+        unsafe { read_remote_utf16(handle, dos_path.buffer.cast::<c_void>(), dos_path.length) }
+    }
+
+    /// Directly queries `start_time` (Unix seconds) and working directory for a single PID
+    /// without enumerating system processes or spawning thread pools.
+    pub fn query_process_start_time_and_cwd(pid: u32) -> (u64, Option<String>) {
+        if pid == 0 {
+            return (0, None);
+        }
+        let (handle, can_read_vm) = unsafe {
+            let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if !h.is_null() {
+                (h, true)
+            } else {
+                (OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid), false)
+            }
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return (0, None);
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let start_time = if unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+        } != 0
+        {
+            let ticks =
+                ((creation.dw_high_date_time as u64) << 32) | (creation.dw_low_date_time as u64);
+            (ticks / 10_000_000).saturating_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
+        } else {
+            0
+        };
+
+        let cwd = if can_read_vm {
+            unsafe { read_process_cwd(handle) }
+        } else {
+            None
+        };
+
+        (start_time, cwd)
+    }
+
+    /// Takes a fast kernel snapshot of process parent links via `CreateToolhelp32Snapshot`
+    /// without opening unrelated processes, and walks from `target_pid` up to `max_depth` ancestors.
+    /// Returns `(pid, exe_name)` pairs ordered `[target, parent, grandparent, ...]`.
+    pub fn snapshot_process_ancestry(target_pid: u32, max_depth: usize) -> Vec<(u32, String)> {
+        if target_pid == 0 || max_depth == 0 {
+            return Vec::new();
+        }
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let _guard = HandleGuard(snapshot);
+
+        let entry_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut entry = ProcessEntry32W {
+            dw_size: entry_size,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+
+        let mut map: HashMap<u32, (u32, String)> = HashMap::new();
+        if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+            loop {
+                let nul_pos = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let exe_name = String::from_utf16_lossy(&entry.sz_exe_file[..nul_pos]);
+                map.insert(
+                    entry.th32_process_id,
+                    (entry.th32_parent_process_id, exe_name),
+                );
+
+                entry.dw_size = entry_size;
+                if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+
+        let mut ancestry = Vec::with_capacity(max_depth);
+        let mut visited = HashSet::with_capacity(max_depth);
+        let mut current = target_pid;
+        for _ in 0..max_depth {
+            if !visited.insert(current) {
+                break;
+            }
+            let Some((parent_pid, exe_name)) = map.get(&current) else {
+                break;
+            };
+            ancestry.push((current, exe_name.clone()));
+            if *parent_pid == 0 || *parent_pid == current {
+                break;
+            }
+            current = *parent_pid;
+        }
+
+        ancestry
     }
 
     #[link(name = "user32")]
@@ -1715,6 +2127,42 @@ n[::1]:60000->[::1]:8787\n";
         assert!(
             started.elapsed() < Duration::from_millis(100),
             "cold-start query_title must not block waiting for worker startup"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_snapshot_ancestry_and_metadata_resolve_current_pid_fast() {
+        let pid = std::process::id();
+        let ancestry = win32::snapshot_process_ancestry(pid, MAX_ANCESTRY_DEPTH);
+
+        assert!(!ancestry.is_empty(), "ancestry should include current PID");
+        assert_eq!(ancestry[0].0, pid);
+        assert!(!ancestry[0].1.is_empty());
+        assert!(ancestry.len() <= MAX_ANCESTRY_DEPTH);
+
+        let (meta, found) = fetch_pid_metadata(pid);
+        assert!(found);
+        assert!(meta.start_time > 0, "target PID start_time should be populated");
+        assert!(meta.process_name.is_some());
+        let expected_cwd = std::env::current_dir()
+            .expect("current_dir")
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        let actual_cwd = meta
+            .cwd
+            .as_deref()
+            .expect("target PID cwd should be populated")
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        assert!(
+            actual_cwd.eq_ignore_ascii_case(&expected_cwd),
+            "expected cwd '{expected_cwd}', got '{actual_cwd}'"
+        );
+        assert!(
+            meta.chain_pids.contains(&pid),
+            "chain_pids should contain current test PID"
         );
     }
 }

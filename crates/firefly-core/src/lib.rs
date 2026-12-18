@@ -9,6 +9,7 @@ pub mod live;
 pub mod protocol;
 pub mod proxy;
 pub mod sse;
+pub mod terminal_tasks;
 
 pub use control_api::{ServerBundle, start_servers};
 

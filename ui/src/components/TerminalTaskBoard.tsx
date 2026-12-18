@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
-import { ChevronRight, Loader2, Terminal } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, Copy, Loader2, Terminal } from "lucide-react";
 import type {
   TerminalTaskSort,
   TerminalTaskSummary,
   TerminalTaskWindow,
 } from "../types";
 import {
+  copyToClipboard,
   durationHighlightClass,
   formatDurationMs,
+  isLocalProxyRelayClient,
   shortCwdName,
 } from "../utils/format";
 
@@ -52,6 +54,7 @@ export function TerminalTaskBoard({
 }: TerminalTaskBoardProps) {
   const hasActive = tasks.some((t) => t.is_active);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [copiedNoProxy, setCopiedNoProxy] = useState(false);
   const [snapshot, setSnapshot] = useState<{
     tasks: TerminalTaskSummary[];
     atMs: number;
@@ -99,6 +102,21 @@ export function TerminalTaskBoard({
     ...rows.map((r) => (sort === "model_desc" ? r.effectiveModelMs : r.effectiveSpanMs)),
     1
   );
+
+  const relayTask = tasks.find(
+    (t) =>
+      isLocalProxyRelayClient(t.client_app) ||
+      isLocalProxyRelayClient(t.client_title)
+  );
+  const relayName = relayTask?.client_app || relayTask?.client_title || null;
+
+  const handleCopyNoProxy = async () => {
+    const ok = await copyToClipboard("NO_PROXY=127.0.0.1,localhost,::1");
+    if (ok) {
+      setCopiedNoProxy(true);
+      setTimeout(() => setCopiedNoProxy(false), 1800);
+    }
+  };
 
   return (
     <section className="rounded-xl border border-zinc-200/90 bg-white dark:border-[#242936] dark:bg-[#13161c]">
@@ -179,6 +197,46 @@ export function TerminalTaskBoard({
         </div>
       </div>
 
+      {/* Local Proxy Relay Hint Banner */}
+      {relayName && (
+        <div
+          role="note"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-50/75 px-4 py-2 text-[11px] text-amber-900 dark:border-amber-500/20 dark:bg-amber-950/25 dark:text-amber-200"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="leading-relaxed">
+              检测到请求经本机代理内核{" "}
+              <code className="rounded bg-amber-500/15 px-1 py-0.5 font-mono text-[10px]">
+                {relayName}
+              </code>{" "}
+              中转，无法识别原始终端标题。建议设置环境变量{" "}
+              <code className="rounded bg-amber-500/15 px-1 py-0.5 font-mono text-[10px]">
+                NO_PROXY=127.0.0.1,localhost,::1
+              </code>{" "}
+              并重启终端直连 Firefly。
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopyNoProxy()}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/35 bg-white/80 px-2 py-0.5 font-mono text-[10px] font-medium text-amber-800 transition-colors hover:bg-amber-100/80 dark:border-amber-500/30 dark:bg-amber-950/50 dark:text-amber-200 dark:hover:bg-amber-900/50"
+          >
+            {copiedNoProxy ? (
+              <>
+                <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                已复制
+              </>
+            ) : (
+              <>
+                <Copy className="h-3 w-3" />
+                复制 NO_PROXY
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
       {/* Body */}
       {loading && tasks.length === 0 ? (
         <div className="flex items-center justify-center gap-2 px-4 py-6 text-xs text-zinc-500 dark:text-zinc-400">
@@ -192,6 +250,9 @@ export function TerminalTaskBoard({
       ) : (
         <div className="divide-y divide-zinc-100 dark:divide-[#1f2430]">
           {rows.map(({ task, effectiveSpanMs, effectiveModelMs }) => {
+            const isProxyRelay =
+              isLocalProxyRelayClient(task.client_app) ||
+              isLocalProxyRelayClient(task.client_title);
             const cwdLeaf = shortCwdName(task.client_cwd);
             const secondaryParts = [task.client_app, cwdLeaf].filter(Boolean);
             const secondaryLine = secondaryParts.join(" · ");
@@ -254,6 +315,14 @@ export function TerminalTaskBoard({
                         >
                           {task.client_title}
                         </span>
+                        {isProxyRelay && (
+                          <span
+                            className="shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                            title="请求经本机代理中转，设置 NO_PROXY=127.0.0.1,localhost,::1 可直连 Firefly 并识别真实终端"
+                          >
+                            代理中转
+                          </span>
+                        )}
                         {task.is_retrying && (
                           <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                             重试中

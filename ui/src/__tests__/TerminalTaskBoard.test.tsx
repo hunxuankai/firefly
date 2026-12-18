@@ -132,4 +132,46 @@ describe("TerminalTaskBoard", () => {
     expect(onSelectTask).toHaveBeenCalledTimes(1);
     expect(onSelectTask).toHaveBeenCalledWith(task);
   });
+
+  it("shows NO_PROXY hint banner and relay badge when traffic comes through a local proxy kernel like verge-mihomo", () => {
+    const relayTask = makeTask({
+      task_id: "task-relay",
+      client_title: "verge-mihomo",
+      client_app: "verge-mihomo",
+      client_cwd: null,
+      is_active: false,
+      active_request_ids: [],
+    });
+
+    const { rerender } = render(
+      <TerminalTaskBoard
+        tasks={[relayTask]}
+        window="today"
+        sort="span_desc"
+        onChangeWindow={vi.fn()}
+        onChangeSort={vi.fn()}
+        onSelectTask={vi.fn()}
+      />
+    );
+
+    expect(screen.getByRole("note")).toHaveTextContent(
+      "NO_PROXY=127.0.0.1,localhost,::1"
+    );
+    expect(screen.getByText("代理中转")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制 NO_PROXY" })).toBeInTheDocument();
+
+    // Non-proxy terminal tasks should not display the hint banner.
+    rerender(
+      <TerminalTaskBoard
+        tasks={[makeTask()]}
+        window="today"
+        sort="span_desc"
+        onChangeWindow={vi.fn()}
+        onChangeSort={vi.fn()}
+        onSelectTask={vi.fn()}
+      />
+    );
+    expect(screen.queryByRole("note")).not.toBeInTheDocument();
+    expect(screen.queryByText("代理中转")).not.toBeInTheDocument();
+  });
 });

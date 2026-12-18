@@ -14,6 +14,7 @@ import {
   durationBadgeClass,
   durationHighlightClass,
   formatDurationMs,
+  isLocalProxyRelayClient,
   phaseLabel,
   protocolBadgeClass,
   protocolLabel,
@@ -151,6 +152,9 @@ export function LiveRequestBar({
           liveTaskElapsedMs !== null && liveTaskElapsedMs > liveElapsedMs + 1000;
 
         const busy = busyIds[req.request_id];
+        const isProxyRelay =
+          isLocalProxyRelayClient(req.client_app) ||
+          isLocalProxyRelayClient(req.client_title);
 
         return (
           <div
@@ -219,6 +223,16 @@ export function LiveRequestBar({
                     >
                       <Terminal className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
                       <span className="truncate">{displayTitle}</span>
+                    </span>
+                  )}
+
+                  {isProxyRelay && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+                      title="流量经本机代理内核中转，无法识别原始终端；建议设置 NO_PROXY=127.0.0.1,localhost,::1 直连 Firefly"
+                    >
+                      <AlertTriangle className="h-2.5 w-2.5" />
+                      代理中转
                     </span>
                   )}
 

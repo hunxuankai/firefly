@@ -165,6 +165,44 @@ export function durationBadgeClass(ms: number | null | undefined): string {
   return "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300";
 }
 
+const LOCAL_PROXY_RELAY_PATTERNS = [
+  "verge-mihomo",
+  "mihomo",
+  "clash",
+  "sing-box",
+  "v2ray",
+  "xray",
+  "hysteria",
+  "nekobox",
+  "flclash",
+  "privoxy",
+  "shadowsocks",
+];
+
+/**
+ * Returns true when an attributed client app or title looks like a local proxy kernel
+ * (e.g. Clash Verge / mihomo / sing-box) relaying loopback traffic to Firefly because
+ * `NO_PROXY` does not bypass `127.0.0.1` / `localhost`.
+ */
+export function isLocalProxyRelayClient(
+  appOrTitle: string | null | undefined
+): boolean {
+  if (!appOrTitle) return false;
+  const normalized = appOrTitle
+    .trim()
+    .toLowerCase()
+    .replace(/\.exe$/i, "");
+  if (!normalized) return false;
+  return LOCAL_PROXY_RELAY_PATTERNS.some(
+    (pat) =>
+      normalized === pat ||
+      normalized.startsWith(`${pat}-`) ||
+      normalized.startsWith(`${pat}_`) ||
+      normalized.startsWith(`${pat} `) ||
+      normalized.endsWith(`-${pat}`)
+  );
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {

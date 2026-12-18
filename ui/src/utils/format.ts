@@ -129,6 +129,42 @@ export function statusColorClass(status: number | null | undefined): string {
   return "text-sky-600 dark:text-sky-400";
 }
 
+export function shortCwdName(cwd: string | null | undefined): string | null {
+  if (!cwd) return null;
+  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  const last = parts[parts.length - 1];
+  if (!last || last.endsWith(":")) {
+    return null;
+  }
+  return last;
+}
+
+export function durationHighlightClass(ms: number | null | undefined): string {
+  if (ms !== null && ms !== undefined && Number.isFinite(ms)) {
+    if (ms >= 120_000) {
+      return "font-semibold text-rose-600 dark:text-rose-400";
+    }
+    if (ms >= 30_000) {
+      return "font-semibold text-amber-600 dark:text-amber-300";
+    }
+  }
+  return "text-zinc-600 dark:text-zinc-300";
+}
+
+export function durationBadgeClass(ms: number | null | undefined): string {
+  if (ms !== null && ms !== undefined && Number.isFinite(ms)) {
+    if (ms >= 120_000) {
+      return "bg-rose-500/15 text-rose-700 dark:text-rose-300";
+    }
+    if (ms >= 30_000) {
+      return "bg-amber-500/15 text-amber-700 dark:text-amber-300";
+    }
+  }
+  return "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300";
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {

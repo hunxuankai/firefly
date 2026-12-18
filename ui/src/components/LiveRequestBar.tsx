@@ -6,15 +6,19 @@ import {
   RefreshCw,
   RotateCw,
   Square,
+  Terminal,
   Zap,
 } from "lucide-react";
 import type { LiveRequest } from "../types";
 import {
+  durationBadgeClass,
+  durationHighlightClass,
   formatDurationMs,
   phaseLabel,
   protocolBadgeClass,
   protocolLabel,
   rateLimitLabel,
+  shortCwdName,
 } from "../utils/format";
 
 export interface LiveRequestBarProps {
@@ -80,14 +84,35 @@ export function LiveRequestBar({
     }
   };
 
+  const sortedRequests = requests
+    .map((req) => {
+      const startedMs = Date.parse(req.started_at);
+      const liveElapsedMs = Number.isFinite(startedMs)
+        ? Math.max(req.elapsed_ms, nowMs - startedMs)
+        : req.elapsed_ms;
+      return { req, startedMs, liveElapsedMs };
+    })
+    .sort((a, b) => {
+      if (b.liveElapsedMs !== a.liveElapsedMs) {
+        return b.liveElapsedMs - a.liveElapsedMs;
+      }
+      if (
+        Number.isFinite(a.startedMs) &&
+        Number.isFinite(b.startedMs) &&
+        a.startedMs !== b.startedMs
+      ) {
+        return a.startedMs - b.startedMs;
+      }
+      if (a.req.started_at !== b.req.started_at) {
+        return a.req.started_at.localeCompare(b.req.started_at);
+      }
+      return a.req.request_id.localeCompare(b.req.request_id);
+    });
+
   return (
     <div className="space-y-2.5">
-      {requests.map((req) => {
+      {sortedRequests.map(({ req, liveElapsedMs }) => {
         const isRetrying = req.phase === "retrying";
-        const startedMs = Date.parse(req.started_at);
-        const liveElapsedMs = Number.isFinite(startedMs)
-          ? Math.max(req.elapsed_ms, nowMs - startedMs)
-          : req.elapsed_ms;
 
         let countdownMs: number | null = null;
         if (isRetrying) {
@@ -102,11 +127,35 @@ export function LiveRequestBar({
           }
         }
 
+        const displayTitle = req.client_title || req.session_title;
+        const cwdLeaf = shortCwdName(req.client_cwd);
+        const secondaryLabel = [req.client_app, cwdLeaf].filter(Boolean).join(" · ");
+        const detailParts = [
+          req.client_cwd || null,
+          req.client_pid != null ? `PID ${req.client_pid}` : null,
+        ].filter(Boolean);
+        const distinctSessionNote =
+          req.client_title && req.session_title && req.client_title !== req.session_title
+            ? `会话：${req.session_title}`
+            : null;
+        const terminalTooltip = [displayTitle, distinctSessionNote, ...detailParts]
+          .filter(Boolean)
+          .join(" · ");
+        const secondaryTooltip = [req.client_app, ...detailParts].filter(Boolean).join(" · ");
+
+        const taskStartedMs = req.task_started_at ? Date.parse(req.task_started_at) : Number.NaN;
+        const liveTaskElapsedMs = Number.isFinite(taskStartedMs)
+          ? Math.max(liveElapsedMs, nowMs - taskStartedMs)
+          : null;
+        const showTaskElapsed =
+          liveTaskElapsedMs !== null && liveTaskElapsedMs > liveElapsedMs + 1000;
+
         const busy = busyIds[req.request_id];
 
         return (
           <div
             key={req.request_id}
+            data-request-id={req.request_id}
             className={`rounded-xl border p-3.5 transition-colors ${
               isRetrying
                 ? "border-amber-500/45 bg-amber-50/70 shadow-[0_0_24px_rgba(245,158,11,0.08)] dark:border-amber-500/35 dark:bg-amber-950/20"
@@ -163,12 +212,22 @@ export function LiveRequestBar({
                     </span>
                   )}
 
-                  {req.session_title && (
+                  {displayTitle && (
                     <span
-                      className="max-w-[260px] truncate rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-300"
-                      title={req.session_title}
+                      className="inline-flex max-w-[260px] items-center gap-1 rounded border border-zinc-200/90 bg-zinc-100/90 px-1.5 py-0.5 text-[11px] font-medium text-zinc-800 dark:border-zinc-700/80 dark:bg-zinc-800/90 dark:text-zinc-100"
+                      title={terminalTooltip || displayTitle}
                     >
-                      会话：{req.session_title}
+                      <Terminal className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span className="truncate">{displayTitle}</span>
+                    </span>
+                  )}
+
+                  {secondaryLabel && (
+                    <span
+                      className="max-w-[220px] truncate rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-300"
+                      title={secondaryTooltip || secondaryLabel}
+                    >
+                      {secondaryLabel}
                     </span>
                   )}
                 </div>
@@ -177,10 +236,27 @@ export function LiveRequestBar({
                   <span className="truncate max-w-[360px]" title={req.path}>
                     {req.path}
                   </span>
-                  <span className="inline-flex items-center gap-1 tabular-nums">
+                  <span
+                    className={
+                      liveElapsedMs >= 30_000
+                        ? `inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium tabular-nums ${durationBadgeClass(
+                            liveElapsedMs
+                          )}`
+                        : "inline-flex items-center gap-1 tabular-nums"
+                    }
+                  >
                     <Clock className="h-3 w-3" />
-                    已耗时 {formatDurationMs(liveElapsedMs)}
+                    本次已耗时 {formatDurationMs(liveElapsedMs)}
                   </span>
+                  {showTaskElapsed && liveTaskElapsedMs !== null && (
+                    <span
+                      className={`inline-flex items-center gap-1 tabular-nums ${durationHighlightClass(
+                        liveTaskElapsedMs
+                      )}`}
+                    >
+                      本轮任务 {formatDurationMs(liveTaskElapsedMs)}
+                    </span>
+                  )}
                   {req.retries > 0 && (
                     <span className="tabular-nums text-amber-700 dark:text-amber-300">
                       已重试 {req.retries} 次

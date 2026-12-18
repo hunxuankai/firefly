@@ -12,12 +12,16 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { LiveRequestBar } from "../components/LiveRequestBar";
+import { TerminalTaskBoard } from "../components/TerminalTaskBoard";
 import type { NotifyFn } from "../components/Toast";
 import type {
   LiveRequest,
   SitePublicView,
   SystemInfo,
   SystemMetrics,
+  TerminalTaskSort,
+  TerminalTaskSummary,
+  TerminalTaskWindow,
 } from "../types";
 import {
   copyToClipboard,
@@ -38,6 +42,14 @@ export interface LivePageProps {
   onCancelRequest: (requestId: string) => Promise<void>;
   onRefresh: () => Promise<void>;
   onNotify: NotifyFn;
+  terminalTasks?: TerminalTaskSummary[];
+  activeTerminals?: number;
+  terminalTasksLoading?: boolean;
+  terminalWindow?: TerminalTaskWindow;
+  terminalSort?: TerminalTaskSort;
+  onChangeTerminalWindow?: (w: TerminalTaskWindow) => void;
+  onChangeTerminalSort?: (s: TerminalTaskSort) => void;
+  onInspectTerminalTask?: (task: TerminalTaskSummary) => void;
 }
 
 export function LivePage({
@@ -51,6 +63,14 @@ export function LivePage({
   onCancelRequest,
   onRefresh,
   onNotify,
+  terminalTasks = [],
+  activeTerminals,
+  terminalTasksLoading = false,
+  terminalWindow = "today",
+  terminalSort = "span_desc",
+  onChangeTerminalWindow = () => {},
+  onChangeTerminalSort = () => {},
+  onInspectTerminalTask = () => {},
 }: LivePageProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -130,6 +150,18 @@ export function LivePage({
           onCancel={onCancelRequest}
         />
       </section>
+
+      {/* Terminal Task Duration Leaderboard */}
+      <TerminalTaskBoard
+        tasks={terminalTasks}
+        activeTerminals={activeTerminals}
+        loading={terminalTasksLoading}
+        window={terminalWindow}
+        sort={terminalSort}
+        onChangeWindow={onChangeTerminalWindow}
+        onChangeSort={onChangeTerminalSort}
+        onSelectTask={onInspectTerminalTask}
+      />
 
       {/* Today's Stats Grid */}
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">

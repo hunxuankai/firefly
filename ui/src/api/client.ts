@@ -19,6 +19,9 @@ import type {
   SystemInfo,
   SystemMetrics,
   SystemSettings,
+  TerminalTaskSort,
+  TerminalTasksResponse,
+  TerminalTaskWindow,
   UpdateSettingsPayload,
   UpdateSitePayload,
 } from "../types";
@@ -514,6 +517,9 @@ export class FireflyApiClient {
     if (params.retried_only) qs.set("retried_only", "true");
     if (params.plugin) qs.set("plugin", params.plugin);
     if (params.session) qs.set("session", params.session);
+    if (params.terminal_key) qs.set("terminal_key", params.terminal_key);
+    if (params.client) qs.set("client", params.client);
+    if (params.sort) qs.set("sort", params.sort);
     if (params.since) qs.set("since", params.since);
     if (params.until) qs.set("until", params.until);
     if (params.limit !== undefined) qs.set("limit", String(params.limit));
@@ -522,6 +528,24 @@ export class FireflyApiClient {
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const res = await this.request<{ items: RequestLogRow[] }>(`/api/v1/logs${suffix}`);
     return res.items;
+  }
+
+  getTerminalTasks(
+    params: {
+      window?: TerminalTaskWindow;
+      sort?: TerminalTaskSort;
+      limit?: number;
+      since?: string;
+    } = {}
+  ): Promise<TerminalTasksResponse> {
+    const qs = new URLSearchParams();
+    if (params.window) qs.set("window", params.window);
+    if (params.sort) qs.set("sort", params.sort);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.since) qs.set("since", params.since);
+
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request<TerminalTasksResponse>(`/api/v1/terminals/tasks${suffix}`);
   }
 
   getLogTrace(requestId: string): Promise<RequestTrace> {

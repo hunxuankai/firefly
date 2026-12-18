@@ -238,6 +238,13 @@ export interface LiveRequest {
   path: string;
   session_id: string | null;
   session_title: string | null;
+  terminal_key?: string | null;
+  client_title?: string | null;
+  client_title_is_explicit?: boolean;
+  client_app?: string | null;
+  client_cwd?: string | null;
+  client_pid?: number | null;
+  task_started_at?: string | null;
   phase: string;
   attempt: number;
   retries: number;
@@ -299,6 +306,12 @@ export interface RequestLogRow {
   rate_limit_kind: string | null;
   session_id: string | null;
   session_title: string | null;
+  terminal_key?: string | null;
+  client_title?: string | null;
+  client_title_is_explicit?: boolean;
+  client_app?: string | null;
+  client_cwd?: string | null;
+  client_pid?: number | null;
   error_code: string | null;
   error_type: string | null;
   diagnostics_json: string | null;
@@ -347,10 +360,56 @@ export interface LogsQueryParams {
   retried_only?: boolean;
   plugin?: string;
   session?: string;
+  terminal_key?: string;
+  client?: string;
+  sort?: "created_desc" | "duration_desc";
   since?: string;
   until?: string;
   limit?: number;
   offset?: number;
+}
+
+// ============================================================================
+// Terminal Task Attribution DTOs (matching crates/firefly-core/src/terminal_tasks.rs)
+// ============================================================================
+
+export type TerminalTaskWindow = "today" | "24h" | "7d";
+
+export type TerminalTaskSort = "span_desc" | "model_desc" | "recent";
+
+export interface TerminalTaskSummary {
+  task_id: string;
+  terminal_key: string;
+  client_title: string;
+  client_app: string | null;
+  client_cwd: string | null;
+  client_pid: number | null;
+  is_active: boolean;
+  is_retrying: boolean;
+  started_at: string;
+  last_active_at: string;
+  span_duration_ms: number;
+  model_duration_ms: number;
+  max_request_duration_ms: number;
+  request_count: number;
+  retry_count: number;
+  error_count: number;
+  active_request_ids: string[];
+}
+
+export interface TerminalTasksResponse {
+  window: TerminalTaskWindow;
+  sort: TerminalTaskSort;
+  idleGapMs: number;
+  activeTerminals: number;
+  items: TerminalTaskSummary[];
+}
+
+export interface LogsTerminalDrilldown {
+  terminalKey: string;
+  label: string;
+  since?: string;
+  until?: string;
 }
 
 export interface ReplayResponse {

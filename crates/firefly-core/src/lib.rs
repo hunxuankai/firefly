@@ -1,5 +1,6 @@
 //! Firefly core proxy engine, storage, live state bus, and Control API.
 
+pub mod client_source;
 pub mod config;
 pub mod control_api;
 pub mod db;

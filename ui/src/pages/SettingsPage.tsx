@@ -12,14 +12,20 @@ import {
   Trash2,
 } from "lucide-react";
 import type { FireflyApiClient } from "../api/client";
+import { AppUpdateCard } from "../components/AppUpdateCard";
 import type { NotifyFn } from "../components/Toast";
-import type { SystemSettings } from "../types";
+import type { AppUpdateSnapshot, SystemSettings } from "../types";
 import { copyToClipboard } from "../utils/format";
 
 export interface SettingsPageProps {
   api: FireflyApiClient;
   onNotify: NotifyFn;
   onSystemReloaded?: () => Promise<void>;
+  appVersion?: string;
+  appUpdate?: AppUpdateSnapshot | null;
+  desktopUpdaterAvailable?: boolean;
+  onCheckAppUpdate?: () => Promise<void>;
+  onInstallAppUpdate?: () => Promise<void>;
 }
 
 const CLI_SNIPPETS = [
@@ -49,6 +55,11 @@ export function SettingsPage({
   api,
   onNotify,
   onSystemReloaded,
+  appVersion,
+  appUpdate = null,
+  desktopUpdaterAvailable = false,
+  onCheckAppUpdate,
+  onInstallAppUpdate,
 }: SettingsPageProps) {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -238,6 +249,15 @@ export function SettingsPage({
           保存设置
         </button>
       </div>
+
+      {/* App Version & Auto Updater */}
+      <AppUpdateCard
+        currentVersion={appVersion}
+        updateState={appUpdate}
+        desktopAvailable={desktopUpdaterAvailable}
+        onCheckUpdate={onCheckAppUpdate ?? (async () => {})}
+        onInstallUpdate={onInstallAppUpdate ?? (async () => {})}
+      />
 
       {/* Network & Proxy */}
       <section className="space-y-3 rounded-xl border border-zinc-200/90 bg-white p-4 dark:border-[#242936] dark:bg-[#13161c]">

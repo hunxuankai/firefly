@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { defaultApiClient, type FireflyApiClient } from "./api/client";
+import {
+  checkAppUpdate,
+  getAppUpdateState,
+  installAppUpdate,
+  isDesktopUpdaterAvailable,
+} from "./api/updater";
 import { Layout } from "./components/Layout";
 import { ToastStack, type NotifyFn, type ToastItem, type ToastKind } from "./components/Toast";
 import { LivePage } from "./pages/LivePage";
@@ -9,6 +15,7 @@ import { PluginsPage } from "./pages/PluginsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SitesPage } from "./pages/SitesPage";
 import type {
+  AppUpdateSnapshot,
   LivePluginUpdateCheckEvent,
   LiveRequest,
   LogsTerminalDrilldown,
@@ -72,6 +79,11 @@ export function App({ api = defaultApiClient }: AppProps) {
   const [logsDrilldown, setLogsDrilldown] = useState<LogsTerminalDrilldown | null>(
     null
   );
+  const [desktopUpdaterAvailable] = useState<boolean>(() =>
+    isDesktopUpdaterAvailable()
+  );
+  const [appUpdate, setAppUpdate] = useState<AppUpdateSnapshot | null>(null);
+  const lastTrayCheckSeqRef = useRef(0);
 
   // Toast stack
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -230,6 +242,127 @@ export function App({ api = defaultApiClient }: AppProps) {
     void refreshOverview();
   }, [refreshOverview]);
 
+  const applyAppUpdateSnapshot = useCallback((snap: AppUpdateSnapshot | null) => {
+    if (!snap) return;
+    setAppUpdate(snap);
+    if (snap.trayCheckSeq > lastTrayCheckSeqRef.current) {
+      lastTrayCheckSeqRef.current = snap.trayCheckSeq;
+      setActiveTab("settings");
+    }
+  }, []);
+
+  const refreshAppUpdateState = useCallback(async () => {
+    if (!desktopUpdaterAvailable) return;
+    try {
+      const snap = await getAppUpdateState();
+      applyAppUpdateSnapshot(snap);
+    } catch {
+      // ignore transient IPC error
+    }
+  }, [desktopUpdaterAvailable, applyAppUpdateSnapshot]);
+
+  // Initial desktop updater snapshot + sync on window focus (e.g. tray "检查更新")
+  useEffect(() => {
+    if (!desktopUpdaterAvailable) return;
+    void refreshAppUpdateState();
+
+    const onFocus = () => {
+      void refreshAppUpdateState();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [desktopUpdaterAvailable, refreshAppUpdateState]);
+
+  // Poll updater snapshot only while a startup/manual check or download is active
+  const appUpdateStatus = appUpdate?.status ?? "idle";
+  useEffect(() => {
+    if (!desktopUpdaterAvailable) return;
+    if (appUpdateStatus === "downloading" || appUpdateStatus === "installing") {
+      const timer = setInterval(() => {
+        void refreshAppUpdateState();
+      }, 250);
+      return () => clearInterval(timer);
+    }
+    if (appUpdateStatus === "idle" || appUpdateStatus === "checking") {
+      let ticks = 0;
+      const timer = setInterval(() => {
+        ticks += 1;
+        void refreshAppUpdateState();
+        if (ticks >= 10) {
+          clearInterval(timer);
+        }
+      }, 2000);
+      return () => clearInterval(timer);
+    }
+  }, [desktopUpdaterAvailable, appUpdateStatus, refreshAppUpdateState]);
+
+  const handleCheckAppUpdate = useCallback(async () => {
+    if (!desktopUpdaterAvailable) return;
+    setAppUpdate((prev) =>
+      prev
+        ? { ...prev, status: "checking", error: null }
+        : {
+            status: "checking",
+            currentVersion: systemInfo?.version ?? "0.1.0",
+            latestVersion: null,
+            releaseNotes: null,
+            releaseDate: null,
+            checkedAt: null,
+            downloadedBytes: 0,
+            totalBytes: null,
+            error: null,
+            trayCheckSeq: lastTrayCheckSeqRef.current,
+          }
+    );
+    try {
+      const snap = await checkAppUpdate();
+      applyAppUpdateSnapshot(snap);
+      if (snap?.status === "available" && snap.latestVersion) {
+        notify(`发现新版本 v${snap.latestVersion}`, "info");
+      } else if (snap?.status === "up_to_date") {
+        notify(`当前已是最新版本 v${snap.currentVersion}`, "success");
+      } else if (snap?.status === "error" && snap.error) {
+        notify(`检查更新失败：${snap.error}`, "error");
+      }
+    } catch (err: unknown) {
+      notify(
+        `检查更新失败：${err instanceof Error ? err.message : String(err)}`,
+        "error"
+      );
+      void refreshAppUpdateState();
+    }
+  }, [
+    desktopUpdaterAvailable,
+    systemInfo?.version,
+    applyAppUpdateSnapshot,
+    notify,
+    refreshAppUpdateState,
+  ]);
+
+  const handleInstallAppUpdate = useCallback(async () => {
+    if (!desktopUpdaterAvailable) return;
+    try {
+      const snap = await installAppUpdate();
+      applyAppUpdateSnapshot(snap);
+      if (snap?.status === "downloading") {
+        notify("开始下载更新包，校验完成后将自动安装重启", "info");
+      }
+    } catch (err: unknown) {
+      notify(
+        `启动更新安装失败：${err instanceof Error ? err.message : String(err)}`,
+        "error"
+      );
+      void refreshAppUpdateState();
+    }
+  }, [
+    desktopUpdaterAvailable,
+    applyAppUpdateSnapshot,
+    notify,
+    refreshAppUpdateState,
+  ]);
+
   // Refresh terminal tasks whenever window or sort changes
   useEffect(() => {
     if (!terminalParamsMountedRef.current) {
@@ -386,6 +519,12 @@ export function App({ api = defaultApiClient }: AppProps) {
 
   const retryingCount = liveRequests.filter((r) => r.phase === "retrying").length;
   const pluginUpdatesCount = plugins.filter((p) => p.updateStatus?.hasUpdate).length;
+  const hasAppUpdate =
+    appUpdate !== null &&
+    (appUpdate.status === "available" ||
+      appUpdate.status === "downloading" ||
+      appUpdate.status === "installing") &&
+    Boolean(appUpdate.latestVersion);
 
   return (
     <>
@@ -400,6 +539,8 @@ export function App({ api = defaultApiClient }: AppProps) {
         activeCount={liveRequests.length}
         retryingCount={retryingCount}
         pluginUpdatesCount={pluginUpdatesCount}
+        hasAppUpdate={hasAppUpdate}
+        latestAppVersion={appUpdate?.latestVersion ?? null}
       >
         {connectionError && !connected && (
           <div className="mx-auto mb-4 flex max-w-6xl items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200">
@@ -479,6 +620,11 @@ export function App({ api = defaultApiClient }: AppProps) {
             api={api}
             onNotify={notify}
             onSystemReloaded={refreshOverview}
+            appVersion={systemInfo?.version}
+            appUpdate={appUpdate}
+            desktopUpdaterAvailable={desktopUpdaterAvailable}
+            onCheckAppUpdate={handleCheckAppUpdate}
+            onInstallAppUpdate={handleInstallAppUpdate}
           />
         )}
       </Layout>

@@ -448,3 +448,29 @@ export interface ReplayResponse {
     } | null;
   };
 }
+
+// ============================================================================
+// Desktop App Auto-Updater DTOs (matching src-tauri/src/updater.rs)
+// ============================================================================
+
+export type AppUpdateStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "error";
+
+export interface AppUpdateSnapshot {
+  status: AppUpdateStatus;
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseNotes: string | null;
+  releaseDate: string | null;
+  checkedAt: string | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  error: string | null;
+  trayCheckSeq: number;
+}

@@ -25,6 +25,8 @@ export interface LayoutProps {
   activeCount: number;
   retryingCount: number;
   pluginUpdatesCount: number;
+  hasAppUpdate?: boolean;
+  latestAppVersion?: string | null;
   children: ReactNode;
 }
 
@@ -51,6 +53,8 @@ export function Layout({
   activeCount,
   retryingCount,
   pluginUpdatesCount,
+  hasAppUpdate = false,
+  latestAppVersion,
   children,
 }: LayoutProps) {
   return (
@@ -118,6 +122,20 @@ export function Layout({
                 {item.id === "plugins" && pluginUpdatesCount > 0 && (
                   <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 tabular-nums dark:text-amber-300">
                     +{pluginUpdatesCount}
+                  </span>
+                )}
+
+                {item.id === "settings" && hasAppUpdate && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                    title={
+                      latestAppVersion
+                        ? `发现新版本 v${latestAppVersion}`
+                        : "发现新版本"
+                    }
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                    {latestAppVersion ? `v${latestAppVersion}` : "更新"}
                   </span>
                 )}
               </button>

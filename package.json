@@ -9,7 +9,8 @@
     "build:release": "node scripts/build-release.mjs",
     "test:ui": "pnpm --dir ui test",
     "test:plugins": "pnpm --dir packages/plugin-sdk test",
-    "icons:generate": "node scripts/generate-icons.mjs"
+    "icons:generate": "node scripts/generate-icons.mjs",
+    "version:bump": "node scripts/bump-version.mjs"
   },
   "devDependencies": {
     "@resvg/resvg-js": "^2.6.2",

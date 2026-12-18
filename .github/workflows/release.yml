@@ -1,0 +1,102 @@
+name: Release Windows (NSIS + CLI)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            src-tauri -> target
+
+      - name: Verify manifest versions match tag
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match "^v") {
+            $tagVersion = $env:GITHUB_REF_NAME.Substring(1)
+            node scripts/bump-version.mjs --check $tagVersion
+          } else {
+            node scripts/bump-version.mjs --check
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tauriConf = Get-Content -Raw -Path "src-tauri/tauri.conf.json" | ConvertFrom-Json
+          $ver = $tauriConf.version
+          Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Output "tag=v$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build built-in QuickJS plugins
+        run: pnpm build:plugins
+
+      - name: Build Windows NSIS installer & publish Release with latest.json
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "Firefly v__VERSION__"
+          releaseDraft: false
+          prerelease: false
+          generateReleaseNotes: true
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          uploadUpdaterSignatures: true
+
+      - name: Build standalone CLI binary (firefly.exe)
+        run: cargo build --release --bin firefly
+
+      - name: Package and upload standalone CLI archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $outDir = "dist/release-cli"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $archiveName = "firefly-cli-v$($env:RELEASE_VERSION)-windows-x86_64.zip"
+          $archivePath = Join-Path $outDir $archiveName
+          $checksumPath = "$archivePath.sha256"
+
+          Compress-Archive -Path "target/release/firefly.exe" -DestinationPath $archivePath -Force
+          $hash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archiveName" | Out-File -FilePath $checksumPath -Encoding ascii -NoNewline
+
+          gh release upload $env:RELEASE_TAG $archivePath $checksumPath --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

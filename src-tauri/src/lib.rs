@@ -1,6 +1,8 @@
 //! Firefly (萤火) Tauri 2 desktop shell with embedded Rust proxy engine,
 //! system tray integration, and true destroy-on-close lightweight mode.
 
+mod updater;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,18 +92,19 @@ pub struct DesktopState {
     runtime_info: RuntimeInfo,
     data_dir: PathBuf,
     config_store: Arc<ConfigStore>,
-    config: Arc<RwLock<AppConfig>>,
+    pub(crate) config: Arc<RwLock<AppConfig>>,
     clients: Arc<SiteClientPool>,
     plugins: PluginManager,
     live: LiveStateManager,
-    quitting: Arc<AtomicBool>,
+    pub(crate) quitting: Arc<AtomicBool>,
     server_bundle: Mutex<Option<ServerBundle>>,
 }
 
 impl DesktopState {
     /// Gracefully shuts down the embedded proxy & Control API servers and removes `runtime.json`.
-    /// Safe to invoke multiple times (subsequent calls are no-ops).
-    fn shutdown_servers(&self) {
+    /// Safe to invoke multiple times (subsequent calls are no-ops) and from either sync main
+    /// threads or multi-threaded Tokio worker threads (such as updater `on_before_exit`).
+    pub(crate) fn shutdown_servers(&self) {
         let bundle = self
             .server_bundle
             .lock()
@@ -110,14 +113,29 @@ impl DesktopState {
 
         if let Some(bundle) = bundle {
             tracing::info!("shutting down embedded Firefly proxy and Control API servers");
-            tauri::async_runtime::block_on(async {
+            let shutdown_token = bundle.shutdown.clone();
+            let shutdown_fut = async move {
                 if tokio::time::timeout(SHUTDOWN_TIMEOUT, bundle.shutdown())
                     .await
                     .is_err()
                 {
                     tracing::warn!("timed out waiting for Firefly servers to shut down cleanly");
                 }
-            });
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(|| handle.block_on(shutdown_fut));
+                }
+                Ok(_) => {
+                    // Current-thread runtime fallback: signal cancellation immediately without nesting block_on.
+                    shutdown_token.cancel();
+                }
+                Err(_) => {
+                    tauri::async_runtime::block_on(shutdown_fut);
+                }
+            }
             RuntimeInfo::remove_from_dir(&self.data_dir);
             self.live.flush_status_file();
         }
@@ -270,6 +288,7 @@ fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<Str
     let status_item = MenuItem::with_id(app, "status", status_text, false, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let reload_item = MenuItem::with_id(app, "reload", "重载配置与插件", true, None::<&str>)?;
+    let check_update_item = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 Firefly", true, None::<&str>)?;
 
@@ -280,6 +299,7 @@ fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<Str
             &status_item,
             &sep1,
             &reload_item,
+            &check_update_item,
             &sep2,
             &quit_item,
         ],
@@ -323,6 +343,14 @@ fn setup_tray(app: &tauri::App, runtime_info: &RuntimeInfo) -> tauri::Result<Str
                             );
                         }
                     }
+                });
+            }
+            "check_update" => {
+                app.state::<updater::AppUpdaterState>().bump_tray_check_seq();
+                open_or_focus_main_window(app);
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = updater::check_for_update_inner(&app_handle).await;
                 });
             }
             "quit" => {
@@ -513,7 +541,13 @@ pub fn run() {
         .try_init();
 
     let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_runtime_info])
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            get_runtime_info,
+            updater::get_app_update_state,
+            updater::check_app_update,
+            updater::install_app_update,
+        ])
         .setup(|app| {
             let data_dir = default_data_dir();
             fs::create_dir_all(&data_dir).with_context(|| {
@@ -571,9 +605,10 @@ pub fn run() {
                 runtime_info.proxy_host.clone(),
                 runtime_info.proxy_port,
                 initial_tooltip,
-                shutdown_token,
+                shutdown_token.clone(),
             );
 
+            app.manage(updater::AppUpdaterState::new());
             app.manage(DesktopState {
                 runtime_info,
                 data_dir,
@@ -585,6 +620,8 @@ pub fn run() {
                 quitting: Arc::new(AtomicBool::new(false)),
                 server_bundle: Mutex::new(Some(bundle)),
             });
+
+            updater::spawn_startup_update_check(app.handle().clone(), shutdown_token);
 
             Ok(())
         })

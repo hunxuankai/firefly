@@ -296,7 +296,7 @@ impl Database {
             })?;
         }
 
-        let conn = Connection::open(path)
+        let mut conn = Connection::open(path)
             .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
 
         conn.execute_batch(
@@ -310,7 +310,7 @@ impl Database {
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to run SQLite schema migration")?;
 
-        migrate_request_logs_columns(&conn)?;
+        migrate_request_logs_columns(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -335,52 +335,7 @@ impl Database {
     /// Inserts a row into `request_logs`.
     pub fn insert_request_log(&self, row: &RequestLogRow) -> Result<()> {
         let conn = self.lock_conn()?;
-        let created_at = normalize_utc_timestamp(&row.created_at);
-        conn.execute(
-            "INSERT INTO request_logs (
-                id, created_at, site_id, protocol, method, path,
-                status, response_status, duration_ms, attempts, retries,
-                rate_limit_kind, session_id, session_title,
-                error_code, error_type, diagnostics_json, replay_payload_json,
-                terminal_key, client_title, client_title_is_explicit,
-                client_app, client_cwd, client_pid
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21,
-                ?22, ?23, ?24
-            )",
-            params![
-                row.id,
-                created_at,
-                row.site_id,
-                row.protocol,
-                row.method,
-                row.path,
-                row.status.map(i64::from),
-                row.response_status,
-                row.duration_ms,
-                i64::from(row.attempts),
-                i64::from(row.retries),
-                row.rate_limit_kind,
-                row.session_id,
-                row.session_title,
-                row.error_code,
-                row.error_type,
-                row.diagnostics_json,
-                row.replay_payload_json,
-                row.terminal_key,
-                row.client_title,
-                i64::from(row.client_title_is_explicit),
-                row.client_app,
-                row.client_cwd,
-                row.client_pid.map(i64::from),
-            ],
-        )
-        .with_context(|| format!("failed to insert request_log {}", row.id))?;
-        Ok(())
+        insert_request_log_on(&conn, row)
     }
 
     /// Inserts a row into `attempt_logs` and returns the generated row ID.
@@ -465,51 +420,7 @@ impl Database {
             .transaction()
             .with_context(|| format!("failed to begin trace transaction for request {}", req.id))?;
 
-        let req_created_at = normalize_utc_timestamp(&req.created_at);
-        tx.execute(
-            "INSERT INTO request_logs (
-                id, created_at, site_id, protocol, method, path,
-                status, response_status, duration_ms, attempts, retries,
-                rate_limit_kind, session_id, session_title,
-                error_code, error_type, diagnostics_json, replay_payload_json,
-                terminal_key, client_title, client_title_is_explicit,
-                client_app, client_cwd, client_pid
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21,
-                ?22, ?23, ?24
-            )",
-            params![
-                req.id,
-                req_created_at,
-                req.site_id,
-                req.protocol,
-                req.method,
-                req.path,
-                req.status.map(i64::from),
-                req.response_status,
-                req.duration_ms,
-                i64::from(req.attempts),
-                i64::from(req.retries),
-                req.rate_limit_kind,
-                req.session_id,
-                req.session_title,
-                req.error_code,
-                req.error_type,
-                req.diagnostics_json,
-                req.replay_payload_json,
-                req.terminal_key,
-                req.client_title,
-                i64::from(req.client_title_is_explicit),
-                req.client_app,
-                req.client_cwd,
-                req.client_pid.map(i64::from),
-            ],
-        )
-        .with_context(|| format!("failed to insert request_log {}", req.id))?;
+        insert_request_log_on(&tx, req)?;
 
         if !attempts.is_empty() {
             let mut stmt = tx
@@ -1015,13 +926,67 @@ impl Database {
     }
 }
 
-fn migrate_request_logs_columns(conn: &Connection) -> Result<()> {
-    let mut stmt = conn
-        .prepare("PRAGMA table_info(request_logs);")
-        .context("failed to inspect request_logs columns")?;
-    let existing: HashSet<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<_>>()?;
+fn insert_request_log_on(conn: &Connection, row: &RequestLogRow) -> Result<()> {
+    let created_at = normalize_utc_timestamp(&row.created_at);
+    conn.execute(
+        "INSERT INTO request_logs (
+            id, created_at, site_id, protocol, method, path,
+            status, response_status, duration_ms, attempts, retries,
+            rate_limit_kind, session_id, session_title,
+            error_code, error_type, diagnostics_json, replay_payload_json,
+            terminal_key, client_title, client_title_is_explicit,
+            client_app, client_cwd, client_pid
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21,
+            ?22, ?23, ?24
+        )",
+        params![
+            row.id,
+            created_at,
+            row.site_id,
+            row.protocol,
+            row.method,
+            row.path,
+            row.status.map(i64::from),
+            row.response_status,
+            row.duration_ms,
+            i64::from(row.attempts),
+            i64::from(row.retries),
+            row.rate_limit_kind,
+            row.session_id,
+            row.session_title,
+            row.error_code,
+            row.error_type,
+            row.diagnostics_json,
+            row.replay_payload_json,
+            row.terminal_key,
+            row.client_title,
+            i64::from(row.client_title_is_explicit),
+            row.client_app,
+            row.client_cwd,
+            row.client_pid.map(i64::from),
+        ],
+    )
+    .with_context(|| format!("failed to insert request_log {}", row.id))?;
+    Ok(())
+}
+
+fn migrate_request_logs_columns(conn: &mut Connection) -> Result<()> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("failed to begin request_logs migration transaction")?;
+
+    let existing: HashSet<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(request_logs);")
+            .context("failed to inspect request_logs columns")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
 
     let additions = [
         (
@@ -1052,18 +1017,21 @@ fn migrate_request_logs_columns(conn: &Connection) -> Result<()> {
 
     for (col, ddl) in additions {
         if !existing.contains(col) {
-            conn.execute_batch(ddl)
+            tx.execute_batch(ddl)
                 .with_context(|| format!("failed to add column {col} to request_logs"))?;
         }
     }
 
-    conn.execute_batch(
+    tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_request_logs_terminal_created
             ON request_logs(terminal_key, created_at DESC);
          CREATE INDEX IF NOT EXISTS idx_request_logs_duration
             ON request_logs(duration_ms DESC, created_at DESC);",
     )
     .context("failed to create terminal/duration indexes on request_logs")?;
+
+    tx.commit()
+        .context("failed to commit request_logs migration transaction")?;
 
     Ok(())
 }

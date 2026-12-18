@@ -557,6 +557,24 @@ fn migrates_legacy_request_logs_table_and_queries_terminal_filters_and_duration_
     let db_reopened = Database::open(&db_path).expect("reopen migrated db idempotently");
     drop(db_reopened);
 
+    // Verify migration created the terminal and duration indexes on request_logs.
+    {
+        let raw_conn =
+            rusqlite::Connection::open(&db_path).expect("open raw sqlite for index check");
+        let mut stmt = raw_conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'request_logs'",
+            )
+            .expect("prepare sqlite_master index query");
+        let indexes: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query indexes")
+            .collect::<rusqlite::Result<_>>()
+            .expect("collect indexes");
+        assert!(indexes.contains("idx_request_logs_terminal_created"));
+        assert!(indexes.contains("idx_request_logs_duration"));
+    }
+
     let mut r_fast = RequestLogRow::stub("req-fast", "s1", 200);
     r_fast.created_at = "2026-12-17T02:00:00.000Z".to_string();
     r_fast.duration_ms = 1_200;
@@ -646,6 +664,15 @@ fn migrates_legacy_request_logs_table_and_queries_terminal_filters_and_duration_
     assert_eq!(by_client_upper.len(), 1);
     assert_eq!(by_client_upper[0].id, "req-fast");
 
+    let by_client_title = db
+        .query_logs(&LogQueryFilter {
+            client_query: Some("refactor proxy".to_string()),
+            ..Default::default()
+        })
+        .expect("query client_title case-insensitive");
+    assert_eq!(by_client_title.len(), 1);
+    assert_eq!(by_client_title[0].id, "req-slow");
+
     // Backslash and LIKE wildcards (`%`, `_`) must be treated literally.
     let by_backslash = db
         .query_logs(&LogQueryFilter {
@@ -678,6 +705,13 @@ fn migrates_legacy_request_logs_table_and_queries_terminal_filters_and_duration_
         .expect("query terminal logs");
     let term_ids: Vec<&str> = term_rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(term_ids, vec!["req-fast", "req-slow"]);
+
+    // Cutoff with non-UTC offset (+08:00) normalizes to UTC (02:00:30.000Z) and excludes older req-fast.
+    let term_rows_cutoff = db
+        .query_terminal_logs_since("2026-12-17T10:00:30+08:00")
+        .expect("query terminal logs with +08:00 cutoff");
+    let term_cutoff_ids: Vec<&str> = term_rows_cutoff.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(term_cutoff_ids, vec!["req-slow"]);
 
     // 7. Verify get_request_trace returns all 6 new fields on trace.request.
     let trace = db

@@ -21,6 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Json;
 use bytes::Bytes;
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime, SecondsFormat, TimeZone, Utc};
 use futures::stream::{self, Stream};
 use http_body_util::{BodyExt, Limited};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -40,7 +41,7 @@ use uuid::Uuid;
 use crate::VERSION;
 use crate::client_source::{HeaderOnlyClientSourceResolver, SystemClientSourceResolver};
 use crate::config::{AppConfig, AuthMode, ConfigStore, RuntimeInfo, SiteConfig, SitePluginBinding};
-use crate::db::{DailyStats, Database, LogQueryFilter};
+use crate::db::{DailyStats, Database, LogQueryFilter, LogSortOrder};
 use crate::hooks::{
     AttemptDecision, AttemptFailureInput, DiagnosticsEnrichment, DiagnosticsInput, HookContextInfo,
     HookResult, PluginDispatcher, PluginExecutionRecord, RequestHookAction, RequestHookInput,
@@ -50,6 +51,10 @@ use crate::live::{LiveEvent, LiveStateManager};
 use crate::protocol::detect_protocol;
 use crate::proxy::{ProxyState, SiteClientPool, router as proxy_router};
 use crate::sse::SseFrame;
+use crate::terminal_tasks::{
+    DEFAULT_IDLE_GAP_MS, TerminalTaskSort, aggregate_terminal_tasks, format_utc_ms,
+    sample_from_live_request, sample_from_log_row,
+};
 
 /// Control API protocol version returned by `GET /api/v1/system/info`.
 pub const CONTROL_API_VERSION: &str = "1.0";
@@ -550,6 +555,7 @@ pub fn router(state: ControlState) -> Router {
         // Logs & Trace
         .route("/api/v1/logs", get(query_logs).delete(clear_logs))
         .route("/api/v1/logs/{req_id}", get(get_log_trace))
+        .route("/api/v1/terminals/tasks", get(get_terminal_tasks))
         // Debug & Replay
         .route("/api/v1/debug/validate-plugin", post(debug_validate_plugin))
         .route("/api/v1/debug/test-pipeline", post(debug_test_pipeline))
@@ -1864,10 +1870,16 @@ struct LogsQueryParams {
     plugin: Option<String>,
     #[serde(default, alias = "sessionId", alias = "session_id")]
     session: Option<String>,
+    #[serde(default, alias = "terminalKey", alias = "terminal_key")]
+    terminal_key: Option<String>,
+    #[serde(default, alias = "clientQuery", alias = "client_query")]
+    client: Option<String>,
     #[serde(default)]
     since: Option<String>,
     #[serde(default)]
     until: Option<String>,
+    #[serde(default)]
+    sort: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
@@ -1878,6 +1890,24 @@ async fn query_logs(
     State(state): State<ControlState>,
     Query(params): Query<LogsQueryParams>,
 ) -> Result<Json<Value>, ApiError> {
+    let sort = match params
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("created_desc") => LogSortOrder::CreatedDesc,
+        Some("duration_desc") => LogSortOrder::DurationDesc,
+        Some(other) => {
+            return Err(ApiError::bad_request(
+                "invalid_sort",
+                format!(
+                    "unsupported sort '{other}'; expected 'created_desc' or 'duration_desc'"
+                ),
+            ));
+        }
+    };
+
     let filter = LogQueryFilter {
         site_id: params.site.filter(|s| !s.trim().is_empty()),
         protocol: params.protocol.filter(|s| !s.trim().is_empty()),
@@ -1885,11 +1915,19 @@ async fn query_logs(
         retried_only: params.retried_only.unwrap_or(false),
         plugin_id: params.plugin.filter(|s| !s.trim().is_empty()),
         session_id: params.session.filter(|s| !s.trim().is_empty()),
+        terminal_key: params
+            .terminal_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        client_query: params
+            .client
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         since: params.since.filter(|s| !s.trim().is_empty()),
         until: params.until.filter(|s| !s.trim().is_empty()),
+        sort,
         limit: Some(params.limit.unwrap_or(100).clamp(1, 1000)),
         offset: params.offset,
-        ..Default::default()
     };
 
     let db = state.db.clone();
@@ -1929,6 +1967,142 @@ async fn clear_logs(State(state): State<ControlState>) -> Result<Json<Value>, Ap
         .map_err(|err| ApiError::internal(format!("failed to clear logs: {err:#}")))?;
 
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TerminalTasksQueryParams {
+    #[serde(default)]
+    window: Option<String>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    sort: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Computes local timezone midnight (`00:00:00`) for the current local date and
+/// returns it as a UTC RFC 3339 millisecond-precision string.
+fn local_midnight_utc_ms(now_utc: DateTime<Utc>) -> String {
+    let local_date = now_utc.with_timezone(&Local).date_naive();
+    let midnight_naive = local_date.and_time(NaiveTime::MIN);
+    let midnight_utc = Local
+        .from_local_datetime(&midnight_naive)
+        .earliest()
+        .or_else(|| {
+            Local
+                .from_local_datetime(&(midnight_naive + ChronoDuration::hours(1)))
+                .earliest()
+        })
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| now_utc - ChronoDuration::hours(24));
+    midnight_utc.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+async fn get_terminal_tasks(
+    State(state): State<ControlState>,
+    Query(params): Query<TerminalTasksQueryParams>,
+) -> Result<Json<Value>, ApiError> {
+    let now_utc = Utc::now();
+
+    let (window_str, default_since_utc) = match params
+        .window
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("today") => ("today", local_midnight_utc_ms(now_utc)),
+        Some("24h") => (
+            "24h",
+            format_utc_ms((now_utc - ChronoDuration::hours(24)).timestamp_millis()),
+        ),
+        Some("7d") => (
+            "7d",
+            format_utc_ms((now_utc - ChronoDuration::days(7)).timestamp_millis()),
+        ),
+        Some(other) => {
+            return Err(ApiError::bad_request(
+                "invalid_window",
+                format!("unsupported window '{other}'; expected 'today', '24h', or '7d'"),
+            ));
+        }
+    };
+
+    let since_utc = match params
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_since) => {
+            let parsed = DateTime::parse_from_rfc3339(raw_since).map_err(|_| {
+                ApiError::bad_request(
+                    "invalid_since",
+                    format!("invalid RFC 3339 timestamp for since: '{raw_since}'"),
+                )
+            })?;
+            parsed
+                .with_timezone(&Utc)
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+        }
+        None => default_since_utc,
+    };
+
+    let sort = match params
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => TerminalTaskSort::SpanDesc,
+        Some(raw) => TerminalTaskSort::parse(raw).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_sort",
+                format!(
+                    "unsupported sort '{raw}'; expected 'span_desc', 'model_desc', or 'recent'"
+                ),
+            )
+        })?,
+    };
+
+    let limit = params.limit.unwrap_or(50).clamp(1, 200);
+
+    let db = state.db.clone();
+    let since_for_db = since_utc;
+    let completed_rows =
+        tokio::task::spawn_blocking(move || db.query_terminal_logs_since(&since_for_db))
+            .await
+            .map_err(|err| ApiError::internal(format!("terminal tasks query task failed: {err}")))?
+            .map_err(|err| ApiError::internal(format!("failed to query terminal logs: {err:#}")))?;
+
+    let now_ms = Utc::now().timestamp_millis();
+    let completed_samples: Vec<_> = completed_rows
+        .iter()
+        .filter_map(sample_from_log_row)
+        .collect();
+    let active_requests = state.live.snapshot();
+    let active_samples: Vec<_> = active_requests
+        .iter()
+        .filter_map(|req| sample_from_live_request(req, now_ms))
+        .collect();
+
+    let items = aggregate_terminal_tasks(
+        &completed_samples,
+        &active_samples,
+        now_ms,
+        DEFAULT_IDLE_GAP_MS,
+        sort,
+        limit,
+    );
+    let active_terminals = items.iter().filter(|t| t.is_active).count();
+
+    Ok(Json(json!({
+        "window": window_str,
+        "sort": sort.as_str(),
+        "idleGapMs": DEFAULT_IDLE_GAP_MS,
+        "activeTerminals": active_terminals,
+        "items": items,
+    })))
 }
 
 // ============================================================================
@@ -2624,11 +2798,14 @@ pub async fn start_servers(
     let control_app = router(control_state);
 
     let proxy_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(proxy_listener, proxy_app)
-            .with_graceful_shutdown(async move {
-                proxy_cancel.cancelled().await;
-            })
-            .await
+        if let Err(err) = axum::serve(
+            proxy_listener,
+            proxy_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            proxy_cancel.cancelled().await;
+        })
+        .await
         {
             tracing::error!(error = %err, "proxy server exited with error");
         }

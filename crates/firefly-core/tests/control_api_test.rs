@@ -885,3 +885,440 @@ async fn debug_test_pipeline_truncates_oversized_response_and_splits_embedded_qu
     assert_eq!(query_res["upstreamResponse"]["truncated"], false);
     assert_eq!(query_res["upstreamResponse"]["bodyJson"]["query"], "a=1&b=2");
 }
+
+#[tokio::test]
+async fn real_loopback_proxy_request_populates_terminal_tasks_and_supports_log_filters() {
+    let mock_upstream = Router::new()
+        .route(
+            "/v1/messages",
+            post(|headers: HeaderMap| async move {
+                assert!(
+                    headers.get("x-firefly-terminal").is_none(),
+                    "X-Firefly-Terminal must be stripped before forwarding upstream"
+                );
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "msg_fast",
+                        "type": "message",
+                        "content": [{ "type": "text", "text": "fast ok" }]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/messages/slow",
+            post(|headers: HeaderMap| async move {
+                assert!(
+                    headers.get("x-firefly-terminal").is_none(),
+                    "X-Firefly-Terminal must be stripped before forwarding upstream"
+                );
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "msg_slow",
+                        "type": "message",
+                        "content": [{ "type": "text", "text": "slow ok" }]
+                    })),
+                )
+            }),
+        );
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock upstream");
+    let upstream_addr = upstream_listener.local_addr().expect("upstream local addr");
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, mock_upstream).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let config_store = Arc::new(ConfigStore::new(tmp.path().to_path_buf()));
+    let cfg = AppConfig {
+        proxy_host: "127.0.0.1".to_string(),
+        proxy_port: 0,
+        control_port: 0,
+        active_site_id: Some("alpha".to_string()),
+        sites: vec![SiteConfig {
+            id: "alpha".to_string(),
+            name: "Alpha".to_string(),
+            base_url: format!("http://{upstream_addr}"),
+            protocols: vec!["anthropic".to_string()],
+            auth_mode: AuthMode::Passthrough,
+            api_key: None,
+            proxy_url: None,
+            plugins: Vec::new(),
+        }],
+        ..AppConfig::default()
+    };
+    config_store.save(&cfg).expect("save config");
+    let config = Arc::new(RwLock::new(cfg));
+    let clients = Arc::new(SiteClientPool::new());
+    let db = Database::open(&tmp.path().join("data.db")).expect("open sqlite");
+    let live = LiveStateManager::new(Some(tmp.path().join("live-status.json")));
+
+    let bundle = start_servers(
+        config_store,
+        config,
+        clients,
+        db,
+        live,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopPluginAdmin),
+    )
+    .await
+    .expect("start servers");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build reqwest client");
+    let token = bundle.runtime_info.token.clone();
+    let control_base = format!("http://{}", bundle.control_addr);
+    let proxy_base = format!("http://{}", bundle.proxy_addr);
+
+    // 1. Real loopback POST through proxy without custom header -> true OS TCP->PID resolution.
+    let send_first_request = || async {
+        let resp = client
+            .post(format!("{proxy_base}/v1/messages"))
+            .json(&json!({
+                "model": "claude-3-5-sonnet",
+                "max_tokens": 16,
+                "messages": [{ "role": "user", "content": "ping" }]
+            }))
+            .send()
+            .await
+            .expect("send first proxy request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.expect("parse first proxy response");
+        assert_eq!(body["id"], "msg_fast");
+    };
+    send_first_request().await;
+
+    // 2. Query /api/v1/terminals/tasks?window=24h&sort=span_desc and verify PID attribution.
+    let fetch_tasks = || async {
+        client
+            .get(format!(
+                "{control_base}/api/v1/terminals/tasks?window=24h&sort=span_desc"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("get terminal tasks")
+            .json::<Value>()
+            .await
+            .expect("parse terminal tasks json")
+    };
+    let mut tasks_resp = fetch_tasks().await;
+
+    // On a freshly compiled Windows binary under parallel test load, the very first cold
+    // console-title worker probe may exceed the proxy's 150ms attribution budget; if so,
+    // wait for the background probe to settle, clear logs, and re-run the single request once.
+    if tasks_resp["items"]
+        .as_array()
+        .is_some_and(|arr| arr.is_empty())
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cleared = client
+            .delete(format!("{control_base}/api/v1/logs"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("clear cold-start log");
+        assert_eq!(cleared.status(), StatusCode::OK);
+        send_first_request().await;
+        tasks_resp = fetch_tasks().await;
+    }
+
+    assert_eq!(tasks_resp["window"], "24h");
+    assert_eq!(tasks_resp["sort"], "span_desc");
+    assert_eq!(tasks_resp["idleGapMs"], 300_000);
+    assert_eq!(tasks_resp["activeTerminals"], 0);
+    let items = tasks_resp["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+
+    let current_pid = std::process::id();
+    assert_eq!(items[0]["client_pid"], current_pid);
+    assert_eq!(items[0]["request_count"], 1);
+    let pid_terminal_key = items[0]["terminal_key"]
+        .as_str()
+        .expect("terminal_key string")
+        .to_string();
+    assert!(
+        pid_terminal_key.starts_with(&format!("pid:{current_pid}:")),
+        "expected terminal_key starting with 'pid:{current_pid}:', got '{pid_terminal_key}'"
+    );
+    let first_title = items[0]["client_title"]
+        .as_str()
+        .expect("client_title string");
+    assert!(!first_title.trim().is_empty(), "client_title must be non-empty");
+
+    // 3. Send a second (slower) request with explicit X-Firefly-Terminal header.
+    let second_resp = client
+        .post(format!("{proxy_base}/v1/messages/slow"))
+        .header("X-Firefly-Terminal", "Slow Custom Task")
+        .json(&json!({
+            "model": "claude-3-5-sonnet",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "slow ping" }]
+        }))
+        .send()
+        .await
+        .expect("send second proxy request");
+    assert_eq!(second_resp.status(), StatusCode::OK);
+    let second_body: Value = second_resp
+        .json()
+        .await
+        .expect("parse second proxy response");
+    assert_eq!(second_body["id"], "msg_slow");
+
+    // 4. Verify /api/v1/terminals/tasks now returns both terminals and supports model_desc + since.
+    let tasks_model_desc: Value = client
+        .get(format!(
+            "{control_base}/api/v1/terminals/tasks?window=today&sort=model_desc"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("get terminal tasks model_desc")
+        .json()
+        .await
+        .expect("parse json");
+    assert_eq!(tasks_model_desc["window"], "today");
+    assert_eq!(tasks_model_desc["sort"], "model_desc");
+    let model_items = tasks_model_desc["items"].as_array().expect("items array");
+    assert_eq!(model_items.len(), 2);
+    assert_eq!(model_items[0]["terminal_key"], "header:Slow Custom Task");
+    assert_eq!(model_items[0]["client_title"], "Slow Custom Task");
+    assert!(
+        model_items[0]["model_duration_ms"].as_i64().unwrap_or(0)
+            >= model_items[1]["model_duration_ms"].as_i64().unwrap_or(0),
+        "model_desc must order tasks by model_duration_ms descending"
+    );
+
+    // Explicit future `since` filters out completed tasks.
+    let future_tasks: Value = client
+        .get(format!("{control_base}/api/v1/terminals/tasks"))
+        .query(&[("since", "2099-01-01T00:00:00+08:00")])
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("get future terminal tasks")
+        .json()
+        .await
+        .expect("parse json");
+    assert_eq!(
+        future_tasks["items"].as_array().expect("items array").len(),
+        0
+    );
+
+    // 5. Verify /api/v1/logs sorting (duration_desc) and filters (terminal_key, client, camelCase aliases).
+    let sorted_logs: Value = client
+        .get(format!("{control_base}/api/v1/logs?sort=duration_desc"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("get sorted logs")
+        .json()
+        .await
+        .expect("parse json");
+    let sorted_items = sorted_logs["items"].as_array().expect("items array");
+    assert_eq!(sorted_items.len(), 2);
+    assert_eq!(sorted_items[0]["terminal_key"], "header:Slow Custom Task");
+    assert!(
+        sorted_items[0]["duration_ms"].as_i64().unwrap_or(0)
+            >= sorted_items[1]["duration_ms"].as_i64().unwrap_or(0)
+    );
+
+    let filtered_by_terminal: Value = client
+        .get(format!("{control_base}/api/v1/logs"))
+        .query(&[
+            ("terminal_key", pid_terminal_key.as_str()),
+            ("sort", "duration_desc"),
+        ])
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("filter logs by terminal_key")
+        .json()
+        .await
+        .expect("parse json");
+    let terminal_items = filtered_by_terminal["items"]
+        .as_array()
+        .expect("items array");
+    assert_eq!(terminal_items.len(), 1);
+    assert_eq!(terminal_items[0]["terminal_key"], pid_terminal_key);
+
+    let filtered_by_client: Value = client
+        .get(format!("{control_base}/api/v1/logs"))
+        .query(&[("client", "Slow Custom")])
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("filter logs by client")
+        .json()
+        .await
+        .expect("parse json");
+    let client_items = filtered_by_client["items"].as_array().expect("items array");
+    assert_eq!(client_items.len(), 1);
+    assert_eq!(client_items[0]["terminal_key"], "header:Slow Custom Task");
+
+    let filtered_by_camel_aliases: Value = client
+        .get(format!("{control_base}/api/v1/logs"))
+        .query(&[
+            ("terminalKey", "header:Slow Custom Task"),
+            ("clientQuery", "slow custom"),
+            ("sort", "created_desc"),
+        ])
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("filter logs by camelCase aliases")
+        .json()
+        .await
+        .expect("parse json");
+    assert_eq!(
+        filtered_by_camel_aliases["items"]
+            .as_array()
+            .expect("items array")
+            .len(),
+        1
+    );
+
+    // 6. Verify 400 validation errors on /api/v1/logs and /api/v1/terminals/tasks.
+    let bad_log_sort = client
+        .get(format!("{control_base}/api/v1/logs?sort=bogus"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("bad log sort");
+    assert_eq!(bad_log_sort.status(), StatusCode::BAD_REQUEST);
+    let body: Value = bad_log_sort.json().await.expect("parse error json");
+    assert_eq!(body["error"]["code"], "invalid_sort");
+
+    let bad_window = client
+        .get(format!(
+            "{control_base}/api/v1/terminals/tasks?window=forever"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("bad window");
+    assert_eq!(bad_window.status(), StatusCode::BAD_REQUEST);
+    let body: Value = bad_window.json().await.expect("parse error json");
+    assert_eq!(body["error"]["code"], "invalid_window");
+
+    let bad_window_with_valid_since = client
+        .get(format!(
+            "{control_base}/api/v1/terminals/tasks?window=forever&since=2025-01-01T00:00:00Z"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("bad window with valid since");
+    assert_eq!(bad_window_with_valid_since.status(), StatusCode::BAD_REQUEST);
+    let body: Value = bad_window_with_valid_since
+        .json()
+        .await
+        .expect("parse error json");
+    assert_eq!(body["error"]["code"], "invalid_window");
+
+    let bad_task_sort = client
+        .get(format!("{control_base}/api/v1/terminals/tasks?sort=bogus"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("bad task sort");
+    assert_eq!(bad_task_sort.status(), StatusCode::BAD_REQUEST);
+    let body: Value = bad_task_sort.json().await.expect("parse error json");
+    assert_eq!(body["error"]["code"], "invalid_sort");
+
+    let bad_since = client
+        .get(format!(
+            "{control_base}/api/v1/terminals/tasks?since=not-a-date"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("bad since");
+    assert_eq!(bad_since.status(), StatusCode::BAD_REQUEST);
+    let body: Value = bad_since.json().await.expect("parse error json");
+    assert_eq!(body["error"]["code"], "invalid_since");
+
+    bundle.shutdown().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn terminal_tasks_merges_live_active_requests_and_respects_window_and_limit() {
+    let h = spawn_control_api(AppConfig::default()).await;
+
+    // Insert a completed terminal request log.
+    let mut completed = RequestLogRow::stub("req-completed-term", "alpha", 200);
+    completed.duration_ms = 2_500;
+    completed.terminal_key = Some("header:Completed Task".to_string());
+    completed.client_title = Some("Completed Task".to_string());
+    completed.client_title_is_explicit = true;
+    h.state
+        .db
+        .insert_request_log(&completed)
+        .expect("insert completed terminal log");
+
+    // Register an active in-flight request with terminal attribution.
+    let mut guard = h.state.live.register(
+        "req-active-term",
+        "alpha",
+        "Alpha",
+        Protocol::Anthropic,
+        "/v1/messages",
+    );
+    let source = firefly_core::client_source::resolve_from_explicit_header("Active Task")
+        .expect("explicit header source");
+    h.state
+        .live
+        .attach_client_source("req-active-term", &source, None);
+
+    // limit=1 should pin the active task first and report activeTerminals=1.
+    let limited: Value = h
+        .client
+        .get(format!(
+            "{}/api/v1/terminals/tasks?window=7d&sort=recent&limit=1",
+            h.base_url
+        ))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("get limited terminal tasks")
+        .json()
+        .await
+        .expect("parse json");
+
+    assert_eq!(limited["window"], "7d");
+    assert_eq!(limited["sort"], "recent");
+    assert_eq!(limited["idleGapMs"], 300_000);
+    assert_eq!(limited["activeTerminals"], 1);
+    let items = limited["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["terminal_key"], "header:Active Task");
+    assert_eq!(items[0]["is_active"], true);
+    assert_eq!(items[0]["active_request_ids"], json!(["req-active-term"]));
+
+    // Without limit=1, both active and completed tasks are returned.
+    let all: Value = h
+        .client
+        .get(format!("{}/api/v1/terminals/tasks", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("get default terminal tasks")
+        .json()
+        .await
+        .expect("parse json");
+    assert_eq!(all["window"], "today");
+    assert_eq!(all["sort"], "span_desc");
+    assert_eq!(all["activeTerminals"], 1);
+    assert_eq!(all["items"].as_array().expect("items array").len(), 2);
+
+    guard.mark_finished(Some(200));
+}

@@ -11,11 +11,15 @@ import { SitesPage } from "./pages/SitesPage";
 import type {
   LivePluginUpdateCheckEvent,
   LiveRequest,
+  LogsTerminalDrilldown,
   NavTab,
   PluginSummaryDto,
   SitePublicView,
   SystemInfo,
   SystemMetrics,
+  TerminalTaskSort,
+  TerminalTaskSummary,
+  TerminalTaskWindow,
   ThemeMode,
 } from "./types";
 
@@ -60,6 +64,14 @@ export function App({ api = defaultApiClient }: AppProps) {
   const [proxyUrl, setProxyUrl] = useState("http://127.0.0.1:17890");
   const [plugins, setPlugins] = useState<PluginSummaryDto[]>([]);
   const [liveRequests, setLiveRequests] = useState<LiveRequest[]>([]);
+  const [terminalTasks, setTerminalTasks] = useState<TerminalTaskSummary[]>([]);
+  const [activeTerminals, setActiveTerminals] = useState(0);
+  const [terminalTasksLoading, setTerminalTasksLoading] = useState(false);
+  const [terminalWindow, setTerminalWindow] = useState<TerminalTaskWindow>("today");
+  const [terminalSort, setTerminalSort] = useState<TerminalTaskSort>("span_desc");
+  const [logsDrilldown, setLogsDrilldown] = useState<LogsTerminalDrilldown | null>(
+    null
+  );
 
   // Toast stack
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -70,6 +82,13 @@ export function App({ api = defaultApiClient }: AppProps) {
     Set<(ev: LivePluginUpdateCheckEvent) => void>
   >(new Set());
   const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const terminalWindowRef = useRef<TerminalTaskWindow>(terminalWindow);
+  const terminalSortRef = useRef<TerminalTaskSort>(terminalSort);
+  const terminalTasksSeqRef = useRef(0);
+  const terminalTasksDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const terminalParamsMountedRef = useRef(false);
 
   const clearDisconnectTimer = useCallback(() => {
     if (disconnectTimerRef.current !== null) {
@@ -77,6 +96,28 @@ export function App({ api = defaultApiClient }: AppProps) {
       disconnectTimerRef.current = null;
     }
   }, []);
+
+  const clearTerminalTasksDebounce = useCallback(() => {
+    if (terminalTasksDebounceRef.current !== null) {
+      clearTimeout(terminalTasksDebounceRef.current);
+      terminalTasksDebounceRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    terminalWindowRef.current = terminalWindow;
+  }, [terminalWindow]);
+
+  useEffect(() => {
+    terminalSortRef.current = terminalSort;
+  }, [terminalSort]);
+
+  useEffect(() => {
+    return () => {
+      terminalTasksSeqRef.current += 1;
+      clearTerminalTasksDebounce();
+    };
+  }, [clearTerminalTasksDebounce]);
 
   const notify: NotifyFn = useCallback((message: string, kind: ToastKind = "info") => {
     const id = toastIdRef.current++;
@@ -122,6 +163,41 @@ export function App({ api = defaultApiClient }: AppProps) {
     setMetrics(m);
   }, [api]);
 
+  const refreshTerminalTasks = useCallback(
+    async (
+      windowOverride?: TerminalTaskWindow,
+      sortOverride?: TerminalTaskSort
+    ) => {
+      const reqSeq = ++terminalTasksSeqRef.current;
+      const win = windowOverride ?? terminalWindowRef.current;
+      const sort = sortOverride ?? terminalSortRef.current;
+      setTerminalTasksLoading(true);
+      try {
+        const res = await api.getTerminalTasks({
+          window: win,
+          sort,
+          limit: 30,
+        });
+        if (reqSeq !== terminalTasksSeqRef.current) return;
+        setTerminalTasks(res.items);
+        setActiveTerminals(res.activeTerminals);
+      } finally {
+        if (reqSeq === terminalTasksSeqRef.current) {
+          setTerminalTasksLoading(false);
+        }
+      }
+    },
+    [api]
+  );
+
+  const scheduleTerminalTasksRefresh = useCallback(() => {
+    clearTerminalTasksDebounce();
+    terminalTasksDebounceRef.current = setTimeout(() => {
+      terminalTasksDebounceRef.current = null;
+      void refreshTerminalTasks().catch(() => {});
+    }, 300);
+  }, [clearTerminalTasksDebounce, refreshTerminalTasks]);
+
   const refreshOverview = useCallback(async () => {
     try {
       const [info, m, sitesRes, pluginList] = await Promise.all([
@@ -129,6 +205,7 @@ export function App({ api = defaultApiClient }: AppProps) {
         api.getSystemMetrics(),
         api.listSites(),
         api.listPlugins(),
+        refreshTerminalTasks().catch(() => {}),
       ]);
       setSystemInfo(info);
       setMetrics(m);
@@ -146,12 +223,21 @@ export function App({ api = defaultApiClient }: AppProps) {
         err instanceof Error ? err.message : "无法连接到本地 Firefly Control API"
       );
     }
-  }, [api, clearDisconnectTimer]);
+  }, [api, clearDisconnectTimer, refreshTerminalTasks]);
 
   // Initial bootstrap
   useEffect(() => {
     void refreshOverview();
   }, [refreshOverview]);
+
+  // Refresh terminal tasks whenever window or sort changes
+  useEffect(() => {
+    if (!terminalParamsMountedRef.current) {
+      terminalParamsMountedRef.current = true;
+      return;
+    }
+    void refreshTerminalTasks(terminalWindow, terminalSort).catch(() => {});
+  }, [terminalWindow, terminalSort, refreshTerminalTasks]);
 
   // Live SSE subscription
   useEffect(() => {
@@ -186,6 +272,7 @@ export function App({ api = defaultApiClient }: AppProps) {
                 )
               : [...prev, ev.data.request];
           });
+          scheduleTerminalTasksRefresh();
         } else if (ev.event === "updated") {
           setLiveRequests((prev) => {
             const exists = prev.some(
@@ -202,6 +289,7 @@ export function App({ api = defaultApiClient }: AppProps) {
             prev.filter((r) => r.request_id !== ev.data.request_id)
           );
           void refreshMetrics().catch(() => {});
+          scheduleTerminalTasksRefresh();
         }
       },
       onPluginUpdateCheck: (ev) => {
@@ -231,18 +319,36 @@ export function App({ api = defaultApiClient }: AppProps) {
 
     return () => {
       clearDisconnectTimer();
+      clearTerminalTasksDebounce();
       unsubscribe();
     };
-  }, [api, refreshMetrics, clearDisconnectTimer]);
+  }, [
+    api,
+    refreshMetrics,
+    clearDisconnectTimer,
+    clearTerminalTasksDebounce,
+    scheduleTerminalTasksRefresh,
+  ]);
 
-  // Periodic lightweight metrics refresh while viewing Live tab
+  // Periodic lightweight metrics & terminal tasks refresh while viewing Live tab
   useEffect(() => {
     if (activeTab !== "live") return;
     const timer = setInterval(() => {
       void refreshMetrics().catch(() => {});
+      void refreshTerminalTasks().catch(() => {});
     }, 5000);
     return () => clearInterval(timer);
-  }, [activeTab, refreshMetrics]);
+  }, [activeTab, refreshMetrics, refreshTerminalTasks]);
+
+  const handleInspectTerminalTask = useCallback((task: TerminalTaskSummary) => {
+    setLogsDrilldown({
+      terminalKey: task.terminal_key,
+      label: task.client_title,
+      since: task.started_at,
+      until: task.is_active ? undefined : task.last_active_at,
+    });
+    setActiveTab("logs");
+  }, []);
 
   const subscribePluginUpdates = useCallback(
     (listener: (ev: LivePluginUpdateCheckEvent) => void) => {
@@ -326,6 +432,14 @@ export function App({ api = defaultApiClient }: AppProps) {
             onCancelRequest={handleCancelRequest}
             onRefresh={refreshOverview}
             onNotify={notify}
+            terminalTasks={terminalTasks}
+            activeTerminals={activeTerminals}
+            terminalTasksLoading={terminalTasksLoading}
+            terminalWindow={terminalWindow}
+            terminalSort={terminalSort}
+            onChangeTerminalWindow={setTerminalWindow}
+            onChangeTerminalSort={setTerminalSort}
+            onInspectTerminalTask={handleInspectTerminalTask}
           />
         )}
 
@@ -351,7 +465,13 @@ export function App({ api = defaultApiClient }: AppProps) {
         )}
 
         {activeTab === "logs" && (
-          <LogsPage api={api} sites={sites} onNotify={notify} />
+          <LogsPage
+            api={api}
+            sites={sites}
+            onNotify={notify}
+            terminalDrilldown={logsDrilldown}
+            onClearTerminalDrilldown={() => setLogsDrilldown(null)}
+          />
         )}
 
         {activeTab === "settings" && (

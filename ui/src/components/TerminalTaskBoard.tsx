@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronRight, Loader2, Terminal } from "lucide-react";
 import type {
   TerminalTaskSort,
@@ -52,17 +52,19 @@ export function TerminalTaskBoard({
 }: TerminalTaskBoardProps) {
   const hasActive = tasks.some((t) => t.is_active);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const snapshotRef = useRef<{ tasks: TerminalTaskSummary[]; atMs: number }>({
-    tasks,
-    atMs: Date.now(),
-  });
-  if (snapshotRef.current.tasks !== tasks) {
-    snapshotRef.current = { tasks, atMs: Date.now() };
-  }
+  const [snapshot, setSnapshot] = useState<{
+    tasks: TerminalTaskSummary[];
+    atMs: number;
+  }>(() => ({ tasks, atMs: Date.now() }));
+
+  useEffect(() => {
+    const now = Date.now();
+    setSnapshot({ tasks, atMs: now });
+    setNowMs(now);
+  }, [tasks]);
 
   useEffect(() => {
     if (!hasActive) return;
-    setNowMs(Date.now());
     const timer = setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
@@ -74,7 +76,8 @@ export function TerminalTaskBoard({
       ? activeTerminals
       : new Set(tasks.filter((t) => t.is_active).map((t) => t.terminal_key)).size;
 
-  const deltaSinceSnapshot = Math.max(0, nowMs - snapshotRef.current.atMs);
+  const deltaSinceSnapshot =
+    snapshot.tasks === tasks ? Math.max(0, nowMs - snapshot.atMs) : 0;
   const rows = tasks.map((task) => {
     const startedMs = Date.parse(task.started_at);
     const effectiveSpanMs =
@@ -82,7 +85,8 @@ export function TerminalTaskBoard({
         ? Math.max(task.span_duration_ms, nowMs - startedMs)
         : task.span_duration_ms;
     const effectiveModelMs = task.is_active
-      ? task.model_duration_ms + deltaSinceSnapshot
+      ? task.model_duration_ms +
+        deltaSinceSnapshot * Math.max(1, task.active_request_ids.length)
       : task.model_duration_ms;
     return {
       task,
@@ -272,7 +276,7 @@ export function TerminalTaskBoard({
                   <div className="flex shrink-0 items-center gap-2">
                     <div className="text-right">
                       <div className="flex items-baseline justify-end gap-1.5">
-                        <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                        <span className="text-[10px] text-zinc-500 dark:text-zinc-400">
                           任务跨度
                         </span>
                         <span

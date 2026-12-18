@@ -419,8 +419,26 @@ enum SkillCommands {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    if firefly_core::client_source::maybe_run_console_title_worker() {
+        return ExitCode::SUCCESS;
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Error: failed to initialize async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let raw_json_flag = std::env::args().any(|a| a == "--json");
     let cli = match Cli::try_parse() {
         Ok(parsed) => parsed,

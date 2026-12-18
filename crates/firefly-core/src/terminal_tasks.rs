@@ -15,6 +15,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::db::RequestLogRow;
+use crate::live::LiveRequest;
 
 /// Default idle gap (5 minutes) after which a terminal's next request starts a new task segment.
 pub const DEFAULT_IDLE_GAP_MS: i64 = 5 * 60 * 1000;
@@ -136,7 +137,9 @@ pub fn should_split_task(
     if next_start_ms.saturating_sub(prev_end_ms) > idle_gap_ms {
         return true;
     }
-    prev_explicit && next_explicit && !prev_title.eq_ignore_ascii_case(next_title)
+    prev_explicit
+        && next_explicit
+        && !prev_title.trim().eq_ignore_ascii_case(next_title.trim())
 }
 
 /// Advances a terminal's rolling task cursor when a new request starts.
@@ -246,27 +249,73 @@ pub fn sample_from_log_row(row: &RequestLogRow) -> Option<TaskRequestSample> {
         ended_at_ms,
         duration_ms,
         retries: row.retries,
-        is_error: row.status.is_none_or(|s| s >= 400),
+        is_error: row.status.is_none_or(|s| s >= 400)
+            || row
+                .error_code
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty()),
         is_active: false,
         is_retrying: false,
     })
 }
 
+/// Converts an active in-flight [`LiveRequest`] into a [`TaskRequestSample`].
+///
+/// Returns `None` if `req.terminal_key` is missing/blank or `req.started_at` cannot be
+/// parsed as RFC 3339.
+pub fn sample_from_live_request(req: &LiveRequest, now_ms: i64) -> Option<TaskRequestSample> {
+    let terminal_key = req
+        .terminal_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let started_at_ms = parse_rfc3339_ms(&req.started_at)?;
+    let duration_ms = now_ms
+        .saturating_sub(started_at_ms)
+        .max(0)
+        .max(i64::try_from(req.elapsed_ms).unwrap_or(0));
+    let ended_at_ms = now_ms.max(started_at_ms);
+    let (client_title, client_title_is_explicit) = resolve_title(
+        req.client_title.as_deref(),
+        req.client_title_is_explicit,
+        req.session_title.as_deref(),
+    );
+
+    Some(TaskRequestSample {
+        request_id: req.request_id.clone(),
+        terminal_key: terminal_key.to_string(),
+        client_title,
+        client_title_is_explicit,
+        client_app: req.client_app.clone(),
+        client_cwd: req.client_cwd.clone(),
+        client_pid: req.client_pid,
+        started_at_ms,
+        ended_at_ms,
+        duration_ms,
+        retries: req.retries,
+        is_error: false,
+        is_active: true,
+        is_retrying: req.phase == "retrying",
+    })
+}
+
 fn resolve_row_title(row: &RequestLogRow) -> (String, bool) {
-    if let Some(title) = row
-        .client_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return (title.to_string(), row.client_title_is_explicit);
+    resolve_title(
+        row.client_title.as_deref(),
+        row.client_title_is_explicit,
+        row.session_title.as_deref(),
+    )
+}
+
+fn resolve_title(
+    client_title: Option<&str>,
+    client_title_is_explicit: bool,
+    session_title: Option<&str>,
+) -> (String, bool) {
+    if let Some(title) = client_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return (title.to_string(), client_title_is_explicit);
     }
-    if let Some(title) = row
-        .session_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(title) = session_title.map(str::trim).filter(|s| !s.is_empty()) {
         return (title.to_string(), false);
     }
     ("local-client".to_string(), false)
@@ -282,7 +331,6 @@ struct SegmentAccumulator {
     client_pid: Option<u32>,
     started_at_ms: i64,
     last_ended_at_ms: i64,
-    last_active_at_ms: i64,
     model_duration_ms: i64,
     max_request_duration_ms: i64,
     request_count: u32,
@@ -294,14 +342,9 @@ struct SegmentAccumulator {
 }
 
 impl SegmentAccumulator {
-    fn from_first(sample: &TaskRequestSample, now_ms: i64) -> Self {
+    fn from_first(sample: &TaskRequestSample) -> Self {
         let req_dur = sample.duration_ms.max(0);
         let sample_end_ms = sample.ended_at_ms.max(sample.started_at_ms);
-        let last_active_at_ms = if sample.is_active {
-            now_ms.max(sample_end_ms)
-        } else {
-            sample_end_ms
-        };
         let active_request_ids = if sample.is_active {
             vec![sample.request_id.clone()]
         } else {
@@ -310,7 +353,7 @@ impl SegmentAccumulator {
 
         Self {
             first_request_id: sample.request_id.clone(),
-            terminal_key: sample.terminal_key.clone(),
+            terminal_key: sample.terminal_key.trim().to_string(),
             client_title: sample.client_title.clone(),
             title_is_explicit: sample.client_title_is_explicit,
             client_app: sample.client_app.clone(),
@@ -318,7 +361,6 @@ impl SegmentAccumulator {
             client_pid: sample.client_pid,
             started_at_ms: sample.started_at_ms,
             last_ended_at_ms: sample_end_ms,
-            last_active_at_ms,
             model_duration_ms: req_dur,
             max_request_duration_ms: req_dur,
             request_count: 1,
@@ -330,7 +372,7 @@ impl SegmentAccumulator {
         }
     }
 
-    fn push(&mut self, sample: &TaskRequestSample, now_ms: i64) {
+    fn push(&mut self, sample: &TaskRequestSample) {
         if !self.title_is_explicit && sample.client_title_is_explicit {
             self.client_title = sample.client_title.clone();
             self.title_is_explicit = true;
@@ -356,11 +398,6 @@ impl SegmentAccumulator {
         if sample.is_retrying {
             self.is_retrying = true;
         }
-        self.last_active_at_ms = if self.is_active {
-            now_ms.max(self.last_ended_at_ms)
-        } else {
-            self.last_ended_at_ms
-        };
         self.model_duration_ms = self.model_duration_ms.saturating_add(req_dur);
         self.max_request_duration_ms = self.max_request_duration_ms.max(req_dur);
         self.request_count = self.request_count.saturating_add(1);
@@ -381,7 +418,6 @@ impl SegmentAccumulator {
     fn finish(self, now_ms: i64) -> TerminalTaskSummary {
         let effective_end_ms = self.effective_end_ms(now_ms);
         let span_duration_ms = effective_end_ms.saturating_sub(self.started_at_ms).max(0);
-        let last_active_at_ms = self.last_active_at_ms.max(effective_end_ms);
 
         TerminalTaskSummary {
             task_id: format!("{}@{}", self.terminal_key, self.first_request_id),
@@ -393,7 +429,7 @@ impl SegmentAccumulator {
             is_active: self.is_active,
             is_retrying: self.is_retrying,
             started_at: format_utc_ms(self.started_at_ms),
-            last_active_at: format_utc_ms(last_active_at_ms),
+            last_active_at: format_utc_ms(effective_end_ms),
             span_duration_ms,
             model_duration_ms: self.model_duration_ms,
             max_request_duration_ms: self.max_request_duration_ms,
@@ -435,11 +471,11 @@ pub fn aggregate_terminal_tasks(
         deduped.entry(sample.request_id.as_str()).or_insert(sample);
     }
 
-    // Group by terminal_key.
+    // Group by trimmed terminal_key.
     let mut grouped: BTreeMap<&str, Vec<&TaskRequestSample>> = BTreeMap::new();
     for sample in deduped.into_values() {
         grouped
-            .entry(sample.terminal_key.as_str())
+            .entry(sample.terminal_key.trim())
             .or_default()
             .push(sample);
     }
@@ -469,13 +505,13 @@ pub fn aggregate_terminal_tasks(
                         if let Some(finished) = current.take() {
                             summaries.push(finished.finish(now_ms));
                         }
-                        current = Some(SegmentAccumulator::from_first(sample, now_ms));
+                        current = Some(SegmentAccumulator::from_first(sample));
                     } else {
-                        seg.push(sample, now_ms);
+                        seg.push(sample);
                     }
                 }
                 None => {
-                    current = Some(SegmentAccumulator::from_first(sample, now_ms));
+                    current = Some(SegmentAccumulator::from_first(sample));
                 }
             }
         }
@@ -937,6 +973,24 @@ mod tests {
         row_500.status = Some(502);
         assert!(sample_from_log_row(&row_500).expect("502 sample").is_error);
 
+        let mut row_sse_err = row_client.clone();
+        row_sse_err.status = Some(200);
+        row_sse_err.error_code = Some("sse_probe_error".to_string());
+        assert!(
+            sample_from_log_row(&row_sse_err)
+                .expect("200 + sse_probe_error sample")
+                .is_error
+        );
+
+        let mut row_blank_err = row_client;
+        row_blank_err.status = Some(200);
+        row_blank_err.error_code = Some("   ".to_string());
+        assert!(
+            !sample_from_log_row(&row_blank_err)
+                .expect("200 + blank error_code sample")
+                .is_error
+        );
+
         let mut row_none_status = row_default;
         row_none_status.status = None;
         assert!(
@@ -944,5 +998,117 @@ mod tests {
                 .expect("None status sample")
                 .is_error
         );
+    }
+
+    #[test]
+    fn sample_from_live_request_handles_streaming_retrying_and_missing_terminal_key() {
+        use crate::protocol::Protocol;
+
+        let make_live = |id: &str, terminal_key: Option<&str>, phase: &str| LiveRequest {
+            request_id: id.to_string(),
+            site_id: "site-1".to_string(),
+            site_name: "Site 1".to_string(),
+            protocol: Protocol::Anthropic,
+            path: "/v1/messages".to_string(),
+            session_id: None,
+            session_title: Some("Session Fallback".to_string()),
+            terminal_key: terminal_key.map(str::to_string),
+            client_title: Some("Live Window".to_string()),
+            client_title_is_explicit: true,
+            client_app: Some("Windows Terminal".to_string()),
+            client_cwd: Some("D:\\work\\firefly".to_string()),
+            client_pid: Some(777),
+            task_started_at: Some(format_utc_ms(BASE_MS)),
+            phase: phase.to_string(),
+            attempt: 1,
+            retries: 0,
+            retry_in_ms: None,
+            next_retry_at: None,
+            started_at: format_utc_ms(BASE_MS),
+            elapsed_ms: 4_500,
+            reason: None,
+            rate_limit_kind: None,
+            message: None,
+        };
+
+        let now_ms = BASE_MS + 3_000;
+
+        // Missing or blank terminal_key -> None.
+        let no_key = make_live("live-none", None, "streaming");
+        assert!(sample_from_live_request(&no_key, now_ms).is_none());
+
+        let blank_key = make_live("live-blank", Some("   "), "streaming");
+        assert!(sample_from_live_request(&blank_key, now_ms).is_none());
+
+        // Invalid started_at -> None.
+        let mut bad_ts = make_live("live-bad-ts", Some("pid:777:1"), "streaming");
+        bad_ts.started_at = "invalid".to_string();
+        assert!(sample_from_live_request(&bad_ts, now_ms).is_none());
+
+        // Active streaming request: duration takes max(now - started, elapsed_ms).
+        let streaming = make_live("live-stream", Some("  pid:777:1  "), "streaming");
+        let s1 = sample_from_live_request(&streaming, now_ms).expect("streaming sample");
+        assert_eq!(s1.request_id, "live-stream");
+        assert_eq!(s1.terminal_key, "pid:777:1");
+        assert_eq!(s1.client_title, "Live Window");
+        assert!(s1.client_title_is_explicit);
+        assert_eq!(s1.client_app.as_deref(), Some("Windows Terminal"));
+        assert_eq!(s1.client_cwd.as_deref(), Some("D:\\work\\firefly"));
+        assert_eq!(s1.client_pid, Some(777));
+        assert_eq!(s1.started_at_ms, BASE_MS);
+        assert_eq!(s1.ended_at_ms, now_ms);
+        assert_eq!(s1.duration_ms, 4_500);
+        assert!(s1.is_active);
+        assert!(!s1.is_retrying);
+        assert!(!s1.is_error);
+
+        // Retrying request with session_title fallback.
+        let mut retrying = make_live("live-retry", Some("pid:777:1"), "retrying");
+        retrying.client_title = None;
+        retrying.retries = 2;
+        retrying.elapsed_ms = 1_000;
+        let s2 = sample_from_live_request(&retrying, BASE_MS + 8_000).expect("retrying sample");
+        assert_eq!(s2.client_title, "Session Fallback");
+        assert!(!s2.client_title_is_explicit);
+        assert_eq!(s2.duration_ms, 8_000);
+        assert_eq!(s2.retries, 2);
+        assert!(s2.is_active);
+        assert!(s2.is_retrying);
+        assert!(!s2.is_error);
+
+        // Fallback to "local-client" when both client_title and session_title are blank/None.
+        let mut fallback = retrying;
+        fallback.session_title = Some("  ".to_string());
+        let s3 = sample_from_live_request(&fallback, BASE_MS + 8_000).expect("fallback sample");
+        assert_eq!(s3.client_title, "local-client");
+        assert!(!s3.client_title_is_explicit);
+    }
+
+    #[test]
+    fn trims_terminal_keys_and_explicit_titles_consistently() {
+        assert!(!should_split_task(
+            BASE_MS,
+            "  Auth Refactor ",
+            true,
+            BASE_MS + 1_000,
+            "auth refactor",
+            true,
+            DEFAULT_IDLE_GAP_MS,
+        ));
+
+        let s1 = make_sample("req-1", " pid:55:1 ", "  Auth Refactor ", true, 0, 2_000);
+        let s2 = make_sample("req-2", "pid:55:1", "auth refactor", true, 5_000, 3_000);
+        let tasks = aggregate_terminal_tasks(
+            &[s1, s2],
+            &[],
+            BASE_MS + 10_000,
+            DEFAULT_IDLE_GAP_MS,
+            TerminalTaskSort::Recent,
+            10,
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].terminal_key, "pid:55:1");
+        assert_eq!(tasks[0].task_id, "pid:55:1@req-1");
+        assert_eq!(tasks[0].request_count, 2);
     }
 }

@@ -168,6 +168,7 @@ impl From<JsLivePatch> for LivePatch {
             reason: p.reason,
             rate_limit_kind: p.rate_limit_kind,
             message: p.message,
+            ..Default::default()
         }
     }
 }

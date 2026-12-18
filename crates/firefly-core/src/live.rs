@@ -13,10 +13,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
+use crate::client_source::ClientSource;
 use crate::db::now_utc_timestamp;
 use crate::protocol::Protocol;
+use crate::terminal_tasks::{
+    DEFAULT_IDLE_GAP_MS, TerminalTaskCursor, advance_task_cursor, parse_rfc3339_ms,
+};
 
 const LIVE_EVENT_CHANNEL_CAPACITY: usize = 256;
+const MAX_TASK_CURSORS: usize = 512;
 
 /// Snapshot of an active in-flight proxied request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +33,20 @@ pub struct LiveRequest {
     pub path: String,
     pub session_id: Option<String>,
     pub session_title: Option<String>,
+    #[serde(default)]
+    pub terminal_key: Option<String>,
+    #[serde(default)]
+    pub client_title: Option<String>,
+    #[serde(default)]
+    pub client_title_is_explicit: bool,
+    #[serde(default)]
+    pub client_app: Option<String>,
+    #[serde(default)]
+    pub client_cwd: Option<String>,
+    #[serde(default)]
+    pub client_pid: Option<u32>,
+    #[serde(default)]
+    pub task_started_at: Option<String>,
     pub phase: String,
     pub attempt: u32,
     pub retries: u32,
@@ -51,6 +70,20 @@ pub struct LivePatch {
     pub clear_retry_in: bool,
     pub session_id: Option<String>,
     pub session_title: Option<String>,
+    #[serde(default)]
+    pub terminal_key: Option<String>,
+    #[serde(default)]
+    pub client_title: Option<String>,
+    #[serde(default)]
+    pub client_title_is_explicit: Option<bool>,
+    #[serde(default)]
+    pub client_app: Option<String>,
+    #[serde(default)]
+    pub client_cwd: Option<String>,
+    #[serde(default)]
+    pub client_pid: Option<u32>,
+    #[serde(default)]
+    pub task_started_at: Option<String>,
     pub reason: Option<String>,
     pub rate_limit_kind: Option<String>,
     pub message: Option<String>,
@@ -97,6 +130,7 @@ struct LiveEntry {
 
 struct LiveStateInner {
     entries: Mutex<HashMap<String, LiveEntry>>,
+    task_cursors: Mutex<HashMap<String, TerminalTaskCursor>>,
     tx: broadcast::Sender<LiveEvent>,
     status_file_path: Option<PathBuf>,
     flush_lock: Mutex<()>,
@@ -117,6 +151,7 @@ impl LiveStateManager {
         Self {
             inner: Arc::new(LiveStateInner {
                 entries: Mutex::new(HashMap::new()),
+                task_cursors: Mutex::new(HashMap::new()),
                 tx,
                 status_file_path,
                 flush_lock: Mutex::new(()),
@@ -146,6 +181,13 @@ impl LiveStateManager {
             path: path.into(),
             session_id: None,
             session_title: None,
+            terminal_key: None,
+            client_title: None,
+            client_title_is_explicit: false,
+            client_app: None,
+            client_cwd: None,
+            client_pid: None,
+            task_started_at: None,
             phase: "connecting".to_string(),
             attempt: 1,
             retries: 0,
@@ -240,6 +282,27 @@ impl LiveStateManager {
             if let Some(session_title) = patch.session_title {
                 req.session_title = Some(session_title);
             }
+            if let Some(terminal_key) = patch.terminal_key {
+                req.terminal_key = Some(terminal_key);
+            }
+            if let Some(client_title) = patch.client_title {
+                req.client_title = Some(client_title);
+            }
+            if let Some(client_title_is_explicit) = patch.client_title_is_explicit {
+                req.client_title_is_explicit = client_title_is_explicit;
+            }
+            if let Some(client_app) = patch.client_app {
+                req.client_app = Some(client_app);
+            }
+            if let Some(client_cwd) = patch.client_cwd {
+                req.client_cwd = Some(client_cwd);
+            }
+            if let Some(client_pid) = patch.client_pid {
+                req.client_pid = Some(client_pid);
+            }
+            if let Some(task_started_at) = patch.task_started_at {
+                req.task_started_at = Some(task_started_at);
+            }
             if let Some(reason) = patch.reason {
                 req.reason = Some(reason);
             }
@@ -263,15 +326,112 @@ impl LiveStateManager {
         }
     }
 
+    /// Returns whether an in-memory rolling task cursor already exists for `terminal_key`.
+    pub fn has_task_cursor(&self, terminal_key: &str) -> bool {
+        let cursors = self
+            .inner
+            .task_cursors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cursors.contains_key(terminal_key)
+    }
+
+    /// Attaches resolved terminal/client attribution to an active request, advances the
+    /// per-terminal rolling task cursor (falling back to `seeded_cursor` when absent),
+    /// emits [`LiveEvent::Updated`], and schedules a status file update.
+    pub fn attach_client_source(
+        &self,
+        request_id: &str,
+        source: &ClientSource,
+        seeded_cursor: Option<TerminalTaskCursor>,
+    ) {
+        let should_flush = {
+            // Lock order is always `entries` -> `task_cursors` across all methods.
+            let mut entries = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(entry) = entries.get_mut(request_id) else {
+                return;
+            };
+
+            let started_at = entry.request.started_at.clone();
+            let started_at_ms =
+                parse_rfc3339_ms(&started_at).unwrap_or_else(|| Utc::now().timestamp_millis());
+
+            let task_started_at = {
+                let mut cursors = self
+                    .inner
+                    .task_cursors
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let prior = cursors.get(&source.terminal_key).or(seeded_cursor.as_ref());
+                let updated = advance_task_cursor(
+                    prior,
+                    &started_at,
+                    started_at_ms,
+                    &source.client_title,
+                    source.client_title_is_explicit,
+                    DEFAULT_IDLE_GAP_MS,
+                );
+                if !cursors.contains_key(&source.terminal_key)
+                    && cursors.len() >= MAX_TASK_CURSORS
+                    && let Some(oldest_key) = cursors
+                        .iter()
+                        .min_by_key(|(_, cursor)| cursor.last_ended_at_ms)
+                        .map(|(k, _)| k.clone())
+                {
+                    cursors.remove(&oldest_key);
+                }
+                let task_started_at = updated.task_started_at.clone();
+                cursors.insert(source.terminal_key.clone(), updated);
+                task_started_at
+            };
+
+            let req = &mut entry.request;
+            req.terminal_key = Some(source.terminal_key.clone());
+            req.client_title = Some(source.client_title.clone());
+            req.client_title_is_explicit = source.client_title_is_explicit;
+            req.client_app = source.client_app.clone();
+            req.client_cwd = source.client_cwd.clone();
+            req.client_pid = source.client_pid;
+            req.task_started_at = Some(task_started_at);
+            req.elapsed_ms = elapsed_millis(entry.started_instant);
+
+            let _ = self
+                .inner
+                .tx
+                .send(LiveEvent::Updated { request: req.clone() });
+            true
+        };
+
+        if should_flush {
+            self.schedule_status_flush();
+        }
+    }
+
     /// Removes an active request, emits [`LiveEvent::Finished`], and schedules a status file update.
     pub fn finish(&self, request_id: &str, status: Option<u16>) {
         let should_flush = {
+            // Lock order is always `entries` -> `task_cursors` across all methods.
             let mut entries = self
                 .inner
                 .entries
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             if let Some(entry) = entries.remove(request_id) {
+                if let Some(ref terminal_key) = entry.request.terminal_key {
+                    let mut cursors = self
+                        .inner
+                        .task_cursors
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(cursor) = cursors.get_mut(terminal_key) {
+                        cursor.last_ended_at_ms =
+                            cursor.last_ended_at_ms.max(Utc::now().timestamp_millis());
+                    }
+                }
                 let duration_ms = elapsed_millis(entry.started_instant);
                 let _ = self.inner.tx.send(LiveEvent::Finished {
                     request_id: request_id.to_string(),
@@ -521,4 +681,140 @@ impl Drop for LiveRequestGuard {
 
 fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_tasks::format_utc_ms;
+
+    #[test]
+    fn live_state_tracks_terminal_source_and_preserves_task_started_at_across_turns() {
+        let manager = LiveStateManager::new(None);
+        let mut rx = manager.subscribe();
+
+        assert!(!manager.has_task_cursor("pid:900:1"));
+
+        // 1. First request attaches a fallback title -> task_started_at == req1.started_at.
+        let mut g1 = manager.register("req-1", "site-1", "Site 1", Protocol::Anthropic, "/v1/messages");
+        let fallback_source = ClientSource {
+            terminal_key: "pid:900:1".to_string(),
+            client_title: "Windows Terminal · firefly".to_string(),
+            client_title_is_explicit: false,
+            client_app: Some("Windows Terminal".to_string()),
+            client_cwd: Some("D:\\work\\firefly".to_string()),
+            client_pid: Some(900),
+        };
+        manager.attach_client_source("req-1", &fallback_source, None);
+        assert!(manager.has_task_cursor("pid:900:1"));
+
+        let snap1 = manager.snapshot();
+        assert_eq!(snap1.len(), 1);
+        let req1 = &snap1[0];
+        assert_eq!(req1.terminal_key.as_deref(), Some("pid:900:1"));
+        assert_eq!(req1.client_title.as_deref(), Some("Windows Terminal · firefly"));
+        assert!(!req1.client_title_is_explicit);
+        assert_eq!(req1.client_app.as_deref(), Some("Windows Terminal"));
+        assert_eq!(req1.client_cwd.as_deref(), Some("D:\\work\\firefly"));
+        assert_eq!(req1.client_pid, Some(900));
+        assert_eq!(req1.task_started_at.as_deref(), Some(req1.started_at.as_str()));
+        let first_started_at = req1.started_at.clone();
+
+        // Drain Started + Updated events for req-1 and verify Updated carried attribution.
+        assert!(matches!(rx.try_recv(), Ok(LiveEvent::Started { .. })));
+        match rx.try_recv() {
+            Ok(LiveEvent::Updated { request }) => {
+                assert_eq!(request.request_id, "req-1");
+                assert_eq!(
+                    request.task_started_at.as_deref(),
+                    Some(first_started_at.as_str())
+                );
+            }
+            other => panic!("expected LiveEvent::Updated for req-1, got {other:?}"),
+        }
+
+        g1.mark_finished(Some(200));
+
+        // Ensure distinct millisecond timestamp for subsequent request.
+        std::thread::sleep(Duration::from_millis(5));
+
+        // 2. Second request upgrades fallback title to explicit title -> preserves first task_started_at.
+        let mut g2 = manager.register("req-2", "site-1", "Site 1", Protocol::Anthropic, "/v1/messages");
+        let explicit_a = ClientSource {
+            terminal_key: "pid:900:1".to_string(),
+            client_title: "Auth Refactor".to_string(),
+            client_title_is_explicit: true,
+            client_app: Some("Windows Terminal".to_string()),
+            client_cwd: Some("D:\\work\\firefly".to_string()),
+            client_pid: Some(900),
+        };
+        manager.attach_client_source("req-2", &explicit_a, None);
+
+        let snap2 = manager.snapshot();
+        assert_eq!(snap2.len(), 1);
+        let req2 = &snap2[0];
+        assert_ne!(req2.started_at, first_started_at);
+        assert_eq!(req2.client_title.as_deref(), Some("Auth Refactor"));
+        assert!(req2.client_title_is_explicit);
+        assert_eq!(req2.task_started_at.as_deref(), Some(first_started_at.as_str()));
+
+        g2.mark_finished(Some(200));
+
+        std::thread::sleep(Duration::from_millis(5));
+
+        // 3. Third request switches to a different explicit title -> fresh task_started_at == req3.started_at.
+        let mut g3 = manager.register("req-3", "site-1", "Site 1", Protocol::Anthropic, "/v1/messages");
+        let explicit_b = ClientSource {
+            terminal_key: "pid:900:1".to_string(),
+            client_title: "Billing Migration".to_string(),
+            client_title_is_explicit: true,
+            client_app: Some("Windows Terminal".to_string()),
+            client_cwd: Some("D:\\work\\firefly".to_string()),
+            client_pid: Some(900),
+        };
+        manager.attach_client_source("req-3", &explicit_b, None);
+
+        let snap3 = manager.snapshot();
+        assert_eq!(snap3.len(), 1);
+        let req3 = &snap3[0];
+        assert_ne!(req3.started_at, first_started_at);
+        assert_eq!(req3.task_started_at.as_deref(), Some(req3.started_at.as_str()));
+        assert_ne!(req3.task_started_at.as_deref(), Some(first_started_at.as_str()));
+
+        g3.mark_finished(Some(200));
+
+        // 4. Cold terminal with no in-memory cursor seeds from `seeded_cursor` and preserves its task_started_at.
+        let now_ms = Utc::now().timestamp_millis();
+        let seeded_started_ms = now_ms - 60_000;
+        let seeded_started_at = format_utc_ms(seeded_started_ms);
+        let seeded_cursor = TerminalTaskCursor {
+            task_started_at: seeded_started_at.clone(),
+            task_started_at_ms: seeded_started_ms,
+            last_ended_at_ms: now_ms - 10_000,
+            title: "Seeded Task".to_string(),
+            title_is_explicit: true,
+        };
+        assert!(!manager.has_task_cursor("pid:901:1"));
+
+        let mut g4 = manager.register("req-4", "site-1", "Site 1", Protocol::Anthropic, "/v1/messages");
+        let seeded_source = ClientSource {
+            terminal_key: "pid:901:1".to_string(),
+            client_title: "seeded task".to_string(),
+            client_title_is_explicit: true,
+            client_app: Some("VS Code".to_string()),
+            client_cwd: None,
+            client_pid: Some(901),
+        };
+        manager.attach_client_source("req-4", &seeded_source, Some(seeded_cursor));
+        assert!(manager.has_task_cursor("pid:901:1"));
+
+        let snap4 = manager.snapshot();
+        assert_eq!(snap4.len(), 1);
+        assert_eq!(
+            snap4[0].task_started_at.as_deref(),
+            Some(seeded_started_at.as_str())
+        );
+
+        g4.mark_finished(Some(200));
+    }
 }

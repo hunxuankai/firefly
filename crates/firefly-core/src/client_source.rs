@@ -406,11 +406,18 @@ impl Default for SystemClientSourceResolver {
 
 impl SystemClientSourceResolver {
     pub fn new() -> Self {
+        #[cfg(windows)]
+        let title_worker = {
+            let worker = win32::WindowsConsoleTitleClient::new();
+            worker.ensure_worker_spawning();
+            worker
+        };
+
         Self {
             socket_cache: Mutex::new(HashMap::new()),
             pid_meta_cache: Mutex::new(HashMap::new()),
             #[cfg(windows)]
-            title_worker: win32::WindowsConsoleTitleClient::new(),
+            title_worker,
         }
     }
 
@@ -657,7 +664,7 @@ mod win32 {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::os::windows::process::CommandExt;
     use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     use serde::{Deserialize, Serialize};
@@ -965,22 +972,95 @@ mod win32 {
 
     struct WorkerSlot {
         worker: Option<ActiveWorker>,
+        spawning: bool,
         last_spawn_failure: Option<Instant>,
         permanently_disabled: bool,
     }
 
     pub struct WindowsConsoleTitleClient {
-        slot: Mutex<WorkerSlot>,
+        slot: Arc<Mutex<WorkerSlot>>,
+    }
+
+    impl Drop for WindowsConsoleTitleClient {
+        fn drop(&mut self) {
+            let worker = {
+                let mut guard = self
+                    .slot
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                guard.permanently_disabled = true;
+                guard.worker.take()
+            };
+            drop(worker);
+        }
     }
 
     impl WindowsConsoleTitleClient {
         pub fn new() -> Self {
             Self {
-                slot: Mutex::new(WorkerSlot {
+                slot: Arc::new(Mutex::new(WorkerSlot {
                     worker: None,
+                    spawning: false,
                     last_spawn_failure: None,
                     permanently_disabled: false,
-                }),
+                })),
+            }
+        }
+
+        /// Triggers non-blocking background startup of the console-title worker if it is not
+        /// already running, currently spawning, permanently disabled, or in respawn cooldown.
+        pub fn ensure_worker_spawning(&self) {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.maybe_spawn_locked(&mut guard);
+        }
+
+        fn maybe_spawn_locked(&self, guard: &mut WorkerSlot) {
+            if guard.permanently_disabled || guard.spawning || guard.worker.is_some() {
+                return;
+            }
+            if let Some(last_fail) = guard.last_spawn_failure
+                && last_fail.elapsed() < WORKER_RESPAWN_COOLDOWN
+            {
+                return;
+            }
+
+            guard.spawning = true;
+            let weak_slot = Arc::downgrade(&self.slot);
+            let spawn_res = std::thread::Builder::new()
+                .name("firefly-console-title-spawner".to_string())
+                .spawn(move || {
+                    let outcome = spawn_worker();
+                    // If the client was already dropped, `upgrade()` returns `None` and any
+                    // freshly spawned `ActiveWorker` in `outcome` is dropped immediately.
+                    if let Some(slot_arc) = weak_slot.upgrade() {
+                        let mut guard = slot_arc
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        guard.spawning = false;
+                        if guard.permanently_disabled {
+                            return;
+                        }
+                        match outcome {
+                            SpawnOutcome::Ready(w) => {
+                                guard.worker = Some(w);
+                                guard.last_spawn_failure = None;
+                            }
+                            SpawnOutcome::TemporaryFailure => {
+                                guard.last_spawn_failure = Some(Instant::now());
+                            }
+                            SpawnOutcome::PermanentDisable => {
+                                guard.permanently_disabled = true;
+                            }
+                        }
+                    }
+                });
+
+            if spawn_res.is_err() {
+                guard.spawning = false;
+                guard.last_spawn_failure = Some(Instant::now());
             }
         }
 
@@ -995,39 +1075,26 @@ mod win32 {
             }
 
             if guard.worker.is_none() {
-                if let Some(last_fail) = guard.last_spawn_failure
-                    && last_fail.elapsed() < WORKER_RESPAWN_COOLDOWN
-                {
-                    return None;
-                }
-                match spawn_worker() {
-                    SpawnOutcome::Ready(w) => {
-                        guard.worker = Some(w);
-                        guard.last_spawn_failure = None;
-                    }
-                    SpawnOutcome::TemporaryFailure => {
-                        guard.last_spawn_failure = Some(Instant::now());
-                        return None;
-                    }
-                    SpawnOutcome::PermanentDisable => {
-                        guard.permanently_disabled = true;
-                        return None;
-                    }
-                }
+                self.maybe_spawn_locked(&mut guard);
+                return None;
             }
 
             let worker = guard.worker.as_mut()?;
             if writeln!(worker.stdin, "{pid}").is_err() || worker.stdin.flush().is_err() {
-                guard.worker = None;
+                let failed = guard.worker.take();
                 guard.last_spawn_failure = Some(Instant::now());
+                drop(guard);
+                drop(failed);
                 return None;
             }
 
             match worker.resp_rx.recv_timeout(WORKER_QUERY_TIMEOUT) {
                 Ok(WorkerEvent::Response(title)) => title,
                 _ => {
-                    guard.worker = None;
+                    let failed = guard.worker.take();
                     guard.last_spawn_failure = Some(Instant::now());
+                    drop(guard);
+                    drop(failed);
                     None
                 }
             }
@@ -1635,6 +1702,19 @@ n[::1]:60000->[::1]:8787\n";
         assert_eq!(
             macos::parse_lsof_tcp_pid(sample_v6, peer_v6, unspec_v6),
             Some(3000)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_console_title_client_does_not_block_cold_start() {
+        let client = win32::WindowsConsoleTitleClient::new();
+        client.ensure_worker_spawning();
+        let started = Instant::now();
+        let _ = client.query_title(std::process::id());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "cold-start query_title must not block waiting for worker startup"
         );
     }
 }

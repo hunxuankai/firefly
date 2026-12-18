@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::extract::Query;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, head, post};
+use firefly_core::client_source::ClientSource;
 use firefly_core::config::{AppConfig, AuthMode, ConfigStore, RuntimeInfo, SiteConfig};
 use firefly_core::control_api::{
     ControlState, NoopPluginAdmin, router as control_router, start_servers,
@@ -908,21 +911,27 @@ async fn real_loopback_proxy_request_populates_terminal_tasks_and_supports_log_f
         )
         .route(
             "/v1/messages/slow",
-            post(|headers: HeaderMap| async move {
-                assert!(
-                    headers.get("x-firefly-terminal").is_none(),
-                    "X-Firefly-Terminal must be stripped before forwarding upstream"
-                );
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                (
-                    StatusCode::OK,
-                    axum::Json(json!({
-                        "id": "msg_slow",
-                        "type": "message",
-                        "content": [{ "type": "text", "text": "slow ok" }]
-                    })),
-                )
-            }),
+            post(
+                |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                    assert!(
+                        headers.get("x-firefly-terminal").is_none(),
+                        "X-Firefly-Terminal must be stripped before forwarding upstream"
+                    );
+                    let delay_ms = params
+                        .get("delay_ms")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(200);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "msg_slow",
+                            "type": "message",
+                            "content": [{ "type": "text", "text": "slow ok" }]
+                        })),
+                    )
+                },
+            ),
         );
 
     let upstream_listener = TcpListener::bind("127.0.0.1:0")
@@ -979,57 +988,33 @@ async fn real_loopback_proxy_request_populates_terminal_tasks_and_supports_log_f
     let proxy_base = format!("http://{}", bundle.proxy_addr);
 
     // 1. Real loopback POST through proxy without custom header -> true OS TCP->PID resolution.
-    let send_first_request = || async {
-        let resp = client
-            .post(format!("{proxy_base}/v1/messages"))
-            .json(&json!({
-                "model": "claude-3-5-sonnet",
-                "max_tokens": 16,
-                "messages": [{ "role": "user", "content": "ping" }]
-            }))
-            .send()
-            .await
-            .expect("send first proxy request");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value = resp.json().await.expect("parse first proxy response");
-        assert_eq!(body["id"], "msg_fast");
-    };
-    send_first_request().await;
+    let first_resp = client
+        .post(format!("{proxy_base}/v1/messages"))
+        .json(&json!({
+            "model": "claude-3-5-sonnet",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "ping" }]
+        }))
+        .send()
+        .await
+        .expect("send first proxy request");
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let first_body: Value = first_resp.json().await.expect("parse first proxy response");
+    assert_eq!(first_body["id"], "msg_fast");
 
-    // 2. Query /api/v1/terminals/tasks?window=24h&sort=span_desc and verify PID attribution.
-    let fetch_tasks = || async {
-        client
-            .get(format!(
-                "{control_base}/api/v1/terminals/tasks?window=24h&sort=span_desc"
-            ))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .expect("get terminal tasks")
-            .json::<Value>()
-            .await
-            .expect("parse terminal tasks json")
-    };
-    let mut tasks_resp = fetch_tasks().await;
-
-    // On a freshly compiled Windows binary under parallel test load, the very first cold
-    // console-title worker probe may exceed the proxy's 150ms attribution budget; if so,
-    // wait for the background probe to settle, clear logs, and re-run the single request once.
-    if tasks_resp["items"]
-        .as_array()
-        .is_some_and(|arr| arr.is_empty())
-    {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let cleared = client
-            .delete(format!("{control_base}/api/v1/logs"))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .expect("clear cold-start log");
-        assert_eq!(cleared.status(), StatusCode::OK);
-        send_first_request().await;
-        tasks_resp = fetch_tasks().await;
-    }
+    // 2. Query /api/v1/terminals/tasks?window=24h&sort=span_desc and verify PID attribution
+    // immediately on the very first request (no cold-start retry sleep).
+    let tasks_resp: Value = client
+        .get(format!(
+            "{control_base}/api/v1/terminals/tasks?window=24h&sort=span_desc"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("get terminal tasks")
+        .json()
+        .await
+        .expect("parse terminal tasks json");
 
     assert_eq!(tasks_resp["window"], "24h");
     assert_eq!(tasks_resp["sort"], "span_desc");
@@ -1053,10 +1038,17 @@ async fn real_loopback_proxy_request_populates_terminal_tasks_and_supports_log_f
         .as_str()
         .expect("client_title string");
     assert!(!first_title.trim().is_empty(), "client_title must be non-empty");
+    let first_duration_ms = items[0]["model_duration_ms"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(0) as u64;
+    let slow_delay_ms = first_duration_ms.saturating_add(150).max(200);
 
-    // 3. Send a second (slower) request with explicit X-Firefly-Terminal header.
+    // 3. Send a second (deterministically slower) request with explicit X-Firefly-Terminal header.
     let second_resp = client
-        .post(format!("{proxy_base}/v1/messages/slow"))
+        .post(format!(
+            "{proxy_base}/v1/messages/slow?delay_ms={slow_delay_ms}"
+        ))
         .header("X-Firefly-Terminal", "Slow Custom Task")
         .json(&json!({
             "model": "claude-3-5-sonnet",
@@ -1073,10 +1065,11 @@ async fn real_loopback_proxy_request_populates_terminal_tasks_and_supports_log_f
         .expect("parse second proxy response");
     assert_eq!(second_body["id"], "msg_slow");
 
-    // 4. Verify /api/v1/terminals/tasks now returns both terminals and supports model_desc + since.
+    // 4. Verify /api/v1/terminals/tasks now returns both terminals (using window=24h to avoid
+    // midnight rollover flake) and supports model_desc, window=today, and since.
     let tasks_model_desc: Value = client
         .get(format!(
-            "{control_base}/api/v1/terminals/tasks?window=today&sort=model_desc"
+            "{control_base}/api/v1/terminals/tasks?window=24h&sort=model_desc"
         ))
         .bearer_auth(&token)
         .send()
@@ -1085,7 +1078,7 @@ async fn real_loopback_proxy_request_populates_terminal_tasks_and_supports_log_f
         .json()
         .await
         .expect("parse json");
-    assert_eq!(tasks_model_desc["window"], "today");
+    assert_eq!(tasks_model_desc["window"], "24h");
     assert_eq!(tasks_model_desc["sort"], "model_desc");
     let model_items = tasks_model_desc["items"].as_array().expect("items array");
     assert_eq!(model_items.len(), 2);
@@ -1093,9 +1086,24 @@ async fn real_loopback_proxy_request_populates_terminal_tasks_and_supports_log_f
     assert_eq!(model_items[0]["client_title"], "Slow Custom Task");
     assert!(
         model_items[0]["model_duration_ms"].as_i64().unwrap_or(0)
-            >= model_items[1]["model_duration_ms"].as_i64().unwrap_or(0),
+            > model_items[1]["model_duration_ms"].as_i64().unwrap_or(0),
         "model_desc must order tasks by model_duration_ms descending"
     );
+
+    // Verify window=today returns 200 OK with valid JSON envelope.
+    let today_resp = client
+        .get(format!("{control_base}/api/v1/terminals/tasks?window=today"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("get terminal tasks today");
+    assert_eq!(today_resp.status(), StatusCode::OK);
+    let today_json: Value = today_resp.json().await.expect("parse today json");
+    assert_eq!(today_json["window"], "today");
+    assert_eq!(today_json["sort"], "span_desc");
+    assert_eq!(today_json["idleGapMs"], 300_000);
+    assert!(today_json["activeTerminals"].is_u64());
+    assert!(today_json["items"].is_array());
 
     // Explicit future `since` filters out completed tasks.
     let future_tasks: Value = client
@@ -1265,25 +1273,50 @@ async fn terminal_tasks_merges_live_active_requests_and_respects_window_and_limi
         .insert_request_log(&completed)
         .expect("insert completed terminal log");
 
-    // Register an active in-flight request with terminal attribution.
-    let mut guard = h.state.live.register(
-        "req-active-term",
+    // Register 2 active in-flight requests from 2 distinct terminals.
+    let mut guard1 = h.state.live.register(
+        "req-active-term-1",
         "alpha",
         "Alpha",
         Protocol::Anthropic,
         "/v1/messages",
     );
-    let source = firefly_core::client_source::resolve_from_explicit_header("Active Task")
-        .expect("explicit header source");
+    let source1 = ClientSource {
+        terminal_key: "pid:111:1".to_string(),
+        client_title: "Active Terminal One".to_string(),
+        client_title_is_explicit: true,
+        client_app: Some("Windows Terminal".to_string()),
+        client_cwd: None,
+        client_pid: Some(111),
+    };
     h.state
         .live
-        .attach_client_source("req-active-term", &source, None);
+        .attach_client_source("req-active-term-1", &source1, None);
 
-    // limit=1 should pin the active task first and report activeTerminals=1.
+    let mut guard2 = h.state.live.register(
+        "req-active-term-2",
+        "alpha",
+        "Alpha",
+        Protocol::Anthropic,
+        "/v1/messages",
+    );
+    let source2 = ClientSource {
+        terminal_key: "pid:222:1".to_string(),
+        client_title: "Active Terminal Two".to_string(),
+        client_title_is_explicit: true,
+        client_app: Some("Windows Terminal".to_string()),
+        client_cwd: None,
+        client_pid: Some(222),
+    };
+    h.state
+        .live
+        .attach_client_source("req-active-term-2", &source2, None);
+
+    // limit=1 must truncate items to 1 while reporting pre-truncation activeTerminals=2.
     let limited: Value = h
         .client
         .get(format!(
-            "{}/api/v1/terminals/tasks?window=7d&sort=recent&limit=1",
+            "{}/api/v1/terminals/tasks?window=7d&limit=1",
             h.base_url
         ))
         .bearer_auth(&h.token)
@@ -1295,30 +1328,57 @@ async fn terminal_tasks_merges_live_active_requests_and_respects_window_and_limi
         .expect("parse json");
 
     assert_eq!(limited["window"], "7d");
-    assert_eq!(limited["sort"], "recent");
+    assert_eq!(limited["sort"], "span_desc");
     assert_eq!(limited["idleGapMs"], 300_000);
-    assert_eq!(limited["activeTerminals"], 1);
+    assert_eq!(limited["activeTerminals"], 2);
     let items = limited["items"].as_array().expect("items array");
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["terminal_key"], "header:Active Task");
     assert_eq!(items[0]["is_active"], true);
-    assert_eq!(items[0]["active_request_ids"], json!(["req-active-term"]));
+    assert!(matches!(
+        items[0]["terminal_key"].as_str(),
+        Some("pid:111:1" | "pid:222:1")
+    ));
 
-    // Without limit=1, both active and completed tasks are returned.
+    // A second split active segment on the same terminal_key (`pid:111:1`) should produce
+    // 3 active task entries total while keeping distinct `activeTerminals` equal to 2.
+    let mut guard1b = h.state.live.register(
+        "req-active-term-1b",
+        "alpha",
+        "Alpha",
+        Protocol::Anthropic,
+        "/v1/messages",
+    );
+    let source1b = ClientSource {
+        terminal_key: "pid:111:1".to_string(),
+        client_title: "Active Terminal One Followup".to_string(),
+        client_title_is_explicit: true,
+        client_app: Some("Windows Terminal".to_string()),
+        client_cwd: None,
+        client_pid: Some(111),
+    };
+    h.state
+        .live
+        .attach_client_source("req-active-term-1b", &source1b, None);
+
     let all: Value = h
         .client
-        .get(format!("{}/api/v1/terminals/tasks", h.base_url))
+        .get(format!(
+            "{}/api/v1/terminals/tasks?window=7d&sort=recent",
+            h.base_url
+        ))
         .bearer_auth(&h.token)
         .send()
         .await
-        .expect("get default terminal tasks")
+        .expect("get all terminal tasks")
         .json()
         .await
         .expect("parse json");
-    assert_eq!(all["window"], "today");
-    assert_eq!(all["sort"], "span_desc");
-    assert_eq!(all["activeTerminals"], 1);
-    assert_eq!(all["items"].as_array().expect("items array").len(), 2);
+    assert_eq!(all["window"], "7d");
+    assert_eq!(all["sort"], "recent");
+    assert_eq!(all["activeTerminals"], 2);
+    assert_eq!(all["items"].as_array().expect("items array").len(), 4);
 
-    guard.mark_finished(Some(200));
+    guard1b.mark_finished(Some(200));
+    guard2.mark_finished(Some(200));
+    guard1.mark_finished(Some(200));
 }

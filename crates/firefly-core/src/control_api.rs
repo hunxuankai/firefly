@@ -1,7 +1,7 @@
 //! Versioned local Control API (`/api/v1/*`), decoupled [`PluginAdmin`] trait,
 //! SDK self-documentation endpoints, live SSE stream, and debug/replay engine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -2086,15 +2086,21 @@ async fn get_terminal_tasks(
         .filter_map(|req| sample_from_live_request(req, now_ms))
         .collect();
 
-    let items = aggregate_terminal_tasks(
+    let mut items = aggregate_terminal_tasks(
         &completed_samples,
         &active_samples,
         now_ms,
         DEFAULT_IDLE_GAP_MS,
         sort,
-        limit,
+        usize::MAX,
     );
-    let active_terminals = items.iter().filter(|t| t.is_active).count();
+    let active_terminals = items
+        .iter()
+        .filter(|t| t.is_active)
+        .map(|t| t.terminal_key.as_str())
+        .collect::<HashSet<&str>>()
+        .len();
+    items.truncate(limit);
 
     Ok(Json(json!({
         "window": window_str,
